@@ -745,7 +745,11 @@ async function main() {
         includeSnapshot: Boolean(flags['include-snapshot']),
       }, flags);
       emit(flags, data, (d) => {
-        process.stdout.write(`clicked ${d.element ? `${d.element.tag} "${clip(d.element.text, 60)}"` : `${d.x},${d.y}`}\n`);
+        if (d.forced && !d.element) {
+          process.stdout.write(d.dialogPending ? 'clicked (forced); a JavaScript dialog is open\n' : 'clicked (forced, actionability skipped)\n');
+        } else {
+          process.stdout.write(`clicked ${d.element ? `${d.element.tag} "${clip(d.element.text, 60)}"` : `${d.x},${d.y}`}\n`);
+        }
         if (d.changed && Object.keys(d.changed).length) process.stdout.write(`changed: ${JSON.stringify(d.changed)}\n`);
         if (d.dialogPending) process.stdout.write('a JavaScript dialog is open; handle it with "dshedge dialog"\n');
       });

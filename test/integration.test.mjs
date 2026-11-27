@@ -172,6 +172,11 @@ test('selector actions use the same actionability gate as uids', { timeout: 6000
   }
   runOk(['type', '#edit', 'contenteditable text'], env());
   assert.equal(evalJs(env(), "document.querySelector('#edit').innerText").value, 'contenteditable text');
+  // --force must target the named element, not whatever happens to be focused.
+  runOk(['type', '#name', 'base'], env());
+  runOk(['type', '#hidden', 'WRONG', '--force'], env());
+  assert.equal(evalJs(env(), "document.querySelector('#hidden').value").value, 'WRONG');
+  assert.equal(evalJs(env(), "document.querySelector('#name').value").value, 'base');
   runOk(['click', '#btn'], env());
   assert.equal(text('#out'), 'clicked');
 });

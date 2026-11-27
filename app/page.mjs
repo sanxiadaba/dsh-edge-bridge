@@ -881,7 +881,14 @@ export class PageSession {
       if (force) {
         const forcedId = await this.resolveSelectorObject(selector);
         try {
-          await this.#callOn(forcedId, 'function () { this.click(); return true; }');
+          const res = await this.#callOn(forcedId, 'function () { this.click(); return true; }', 5000).catch((err) => {
+            if (err.code === 'TIMEOUT' && this.pendingDialog) return { dialogPending: true };
+            throw err;
+          });
+          if (res.dialogPending) return { ok: true, forced: true, tab: this.id, dialogPending: true };
+          if (res.exceptionDetails) {
+            throw actionError('ACTION_FAILED', res.exceptionDetails.text || 'forced click failed');
+          }
         } finally {
           await this.releaseObject(forcedId);
         }
@@ -937,6 +944,49 @@ export class PageSession {
     };
   }
 
+  async #forceType({ selector, uid, text, clear, submit }) {
+    let objectId = null;
+    let release = null;
+    if (uid) {
+      objectId = (await this.resolveUid(uid)).objectId;
+    } else {
+      objectId = await this.resolveSelectorObject(selector);
+      release = objectId;
+    }
+    try {
+      const res = await this.#callOnArgs(
+        objectId,
+        `function (text, clear, submit) {
+          const el = this;
+          const inputType = (el.type || '').toLowerCase();
+          const blocked = ['checkbox', 'radio', 'file', 'button', 'submit', 'reset'].includes(inputType);
+          const editable = el.isContentEditable === true || (('value' in el) && !blocked);
+          if (!editable) throw new Error('element is not an editable field');
+          if (el.isContentEditable) {
+            if (clear) el.textContent = '';
+            el.textContent = (el.textContent || '') + text;
+          } else {
+            el.value = clear ? text : String(el.value || '') + text;
+          }
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+          if (submit && el.form) {
+            if (el.form.requestSubmit) el.form.requestSubmit();
+            else el.form.submit();
+          }
+          return true;
+        }`,
+        [text, Boolean(clear), Boolean(submit)],
+      );
+      if (res.exceptionDetails) {
+        throw actionError('NOT_EDITABLE', res.exceptionDetails.text || 'element is not an editable field');
+      }
+      return { ok: true, tab: this.id, forced: true, length: text.length, submitted: Boolean(submit) };
+    } finally {
+      await this.releaseObject(release);
+    }
+  }
+
   async hover({ selector, uid, x, y, modifiers = 0, force = false } = {}) {
     this.assertNoDialog();
     await this.bringToFront();
@@ -967,6 +1017,7 @@ export class PageSession {
   async type({ selector, uid, text = '', clear = false, submit = false, delay = 0, force = false } = {}) {
     this.assertNoDialog();
     if (!selector && !uid) throw new Error('type needs a selector or uid');
+    if (force) return await this.#forceType({ selector, uid, text, clear, submit });
     await this.bringToFront();
     let objectId = null;
     if (uid) {
@@ -1079,6 +1130,7 @@ export class PageSession {
   }
 
   async waitFor({ selector, uid, fn, timeout = 15000, interval = 150, frame } = {}) {
+    this.assertNoDialog();
     const deadline = Date.now() + timeout;
     if (uid) {
       const { objectId } = await this.resolveUid(uid);
@@ -1394,6 +1446,21 @@ export class PageSession {
       {
         objectId,
         functionDeclaration,
+        awaitPromise: true,
+        returnByValue: true,
+        userGesture: true,
+      },
+      { timeout },
+    );
+  }
+
+  async #callOnArgs(objectId, functionDeclaration, args, timeout = 30000) {
+    return this.cdp.send(
+      'Runtime.callFunctionOn',
+      {
+        objectId,
+        functionDeclaration,
+        arguments: args.map((value) => ({ value })),
         awaitPromise: true,
         returnByValue: true,
         userGesture: true,
