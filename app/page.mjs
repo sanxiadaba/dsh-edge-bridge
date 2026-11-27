@@ -1090,6 +1090,7 @@ export class PageSession {
 
   async screenshot({ file, fullPage = false, format = 'png', quality, selector, clip } = {}) {
     this.assertNoDialog();
+    await this.bringToFront();
     await this.refreshLocation();
     let width;
     let height;

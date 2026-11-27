@@ -652,11 +652,15 @@ class Browser {
       if (Number.isFinite(top)) geo.top = top;
       if (Number.isFinite(width)) geo.width = width;
       if (Number.isFinite(height)) geo.height = height;
-      if (Object.keys(geo).length) {
-        await this.browserCdp.send('Browser.setWindowBounds', { windowId, bounds: geo });
+      let after = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (Object.keys(geo).length) {
+          await this.browserCdp.send('Browser.setWindowBounds', { windowId, bounds: geo });
+        }
+        await sleep(200);
+        after = await this.browserCdp.send('Browser.getWindowBounds', { windowId }).catch(() => null);
+        if (!Number.isFinite(width) || after?.bounds?.width === width) break;
       }
-      await sleep(150);
-      const after = await this.browserCdp.send('Browser.getWindowBounds', { windowId }).catch(() => null);
       return { tab: page.id, windowId, bounds: after?.bounds || { windowState: 'normal' } };
     } else {
       throw new Error(`unknown window action: ${action} (use maximize, minimize, fullscreen, normal)`);
@@ -988,9 +992,7 @@ const routes = {
 
   '/screenshot': async (body) => {
     const page = await resolvePage(body);
-    if (body.live) {
-      await page.cdp.send('Page.bringToFront').catch(() => {});
-    }
+    await page.cdp.send('Page.bringToFront').catch(() => {});
     return await page.screenshot(body);
   },
 

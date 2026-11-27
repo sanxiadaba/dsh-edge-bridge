@@ -368,6 +368,7 @@ test('default dialog policy dismisses alerts and confirms', { timeout: 60000 }, 
   const dialog = runOk(['dialog'], env()).json;
   assert.equal(dialog.dialog, null);
   runOk(['click', '#confirm'], env());
+  runOk(['wait', '--fn', "typeof window.__confirmResult === 'boolean'"], env());
   assert.equal(evalJs(env(), 'window.__confirmResult').value, false);
 });
 
