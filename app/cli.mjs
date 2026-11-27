@@ -13,8 +13,6 @@ const BRIDGE = path.join(__dirname, 'bridge.mjs');
 const HOME = os.homedir();
 const DATA_DIR = process.env.DSH_EDGE_DATA || path.join(HOME, '.dsh', 'browser');
 const STATE_FILE = path.join(DATA_DIR, 'state.json');
-const EXT_DIR = path.join(DATA_DIR, 'extension');
-const EXT_TOKEN_FILE = path.join(DATA_DIR, 'extension-token');
 const DEFAULT_PORT = Number(process.env.DSH_EDGE_BRIDGE_PORT || 9333);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -50,7 +48,6 @@ const BOOL_FLAGS = new Set([
   'fullscreen',
   'normal',
   'live',
-  'no-shortcuts',
   'boxes',
   'include-snapshot',
   'abort',
@@ -169,9 +166,8 @@ async function rawCall(state, pathname, body = {}, timeout = 180000) {
 
 async function call(pathname, body = {}, flags = {}) {
   if (flags.session) body.session = String(flags.session);
-  if (flags.live && !pathname.startsWith('/ext') && pathname !== '/ensure' && pathname !== '/shutdown') {
+  if (flags.live && pathname !== '/ensure' && pathname !== '/shutdown') {
     body.live = true;
-    if (flags.browser) body.browser = String(flags.browser);
   }
   const state = await ensureBridge();
   return rawCall(state, pathname, body, Number(flags.timeout || 180000));
@@ -257,124 +253,6 @@ function pidIsBridge(pid) {
   } catch {
     return false;
   }
-}
-
-function edgeExecutable() {
-  const candidates = [
-    process.env.DSH_EDGE_PATH,
-    process.env['ProgramFiles(x86)'] && path.join(process.env['ProgramFiles(x86)'], 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-    process.env.ProgramFiles && path.join(process.env.ProgramFiles, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-    process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-  ].filter(Boolean);
-  return candidates.find((candidate) => fs.existsSync(candidate)) || 'msedge.exe';
-}
-
-function extensionArgs() {
-  return [
-    '--enable-developer-mode',
-    `--load-extension=${EXT_DIR}`,
-    '--restore-last-session',
-  ];
-}
-
-function closeAllEdge() {
-  try {
-    execFileSync(
-      'powershell.exe',
-      ['-NoProfile', '-Command', 'Stop-Process -Name msedge -Force -ErrorAction SilentlyContinue'],
-      { stdio: 'ignore', windowsHide: true, timeout: 15000 },
-    );
-  } catch {
-    /* ignore */
-  }
-}
-
-function launchEdgeWithExtension() {
-  const edge = edgeExecutable();
-  spawn(edge, extensionArgs(), { detached: true, stdio: 'ignore', windowsHide: false }).unref();
-}
-
-function patchEdgeShortcuts() {
-  const script = `
-$ErrorActionPreference = 'SilentlyContinue'
-$ext = ${JSON.stringify(EXT_DIR)}
-$flags = '--enable-developer-mode --load-extension="' + $ext + '" --restore-last-session'
-$dirs = @(
-  (Join-Path $env:APPDATA 'Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar'),
-  (Join-Path $env:USERPROFILE 'Desktop'),
-  (Join-Path $env:PUBLIC 'Desktop'),
-  (Join-Path $env:ProgramData 'Microsoft\\Windows\\Start Menu\\Programs'),
-  (Join-Path $env:APPDATA 'Microsoft\\Windows\\Start Menu\\Programs')
-)
-$backup = '${path.join(DATA_DIR, 'backup', 'shortcuts').replace(/\\/g, '\\\\')}'
-New-Item -ItemType Directory -Force -Path $backup | Out-Null
-$ws = New-Object -ComObject WScript.Shell
-$changed = @()
-foreach ($dir in $dirs) {
-  if (-not (Test-Path $dir)) { continue }
-  Get-ChildItem -Path $dir -Filter '*.lnk' -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
-    $s = $ws.CreateShortcut($_.FullName)
-    if ($s.TargetPath -like '*msedge.exe') {
-      if ($s.Arguments -notlike '*--load-extension*') {
-        Copy-Item $_.FullName (Join-Path $backup $_.Name) -Force
-        $s.Arguments = (($s.Arguments + ' ' + $flags).Trim())
-        $s.Save()
-        $changed += $_.FullName
-      }
-    }
-  }
-}
-$changed | ConvertTo-Json -Compress
-`;
-  try {
-    const out = execFileSync('powershell.exe', ['-NoProfile', '-Command', script], {
-      encoding: 'utf8',
-      windowsHide: true,
-      timeout: 30000,
-    }).trim();
-    return out ? JSON.parse(out) : [];
-  } catch {
-    return [];
-  }
-}
-
-async function waitForExtension(timeout = 45000) {
-  const deadline = Date.now() + timeout;
-  while (Date.now() < deadline) {
-    const data = await call('/live/status', {}, {});
-    const online = (data.clients || []).filter((client) => client.connected);
-    if (online.length) return data;
-    await sleep(1000);
-  }
-  return null;
-}
-
-function ensureExtension() {
-  fs.mkdirSync(EXT_DIR, { recursive: true });
-  let token = '';
-  try {
-    token = fs.readFileSync(EXT_TOKEN_FILE, 'utf8').trim();
-  } catch {
-    /* create below */
-  }
-  if (!token) {
-    token = crypto.randomBytes(24).toString('hex');
-    fs.writeFileSync(EXT_TOKEN_FILE, token);
-  }
-  for (const file of ['manifest.json', 'background.js']) {
-    const dest = path.join(EXT_DIR, file);
-    if (!fs.existsSync(dest)) {
-      const source = path.join(__dirname, 'extension-template', file);
-      if (fs.existsSync(source)) fs.copyFileSync(source, dest);
-    }
-  }
-  const config = `// Generated by dshedge. Do not share this file.\nself.DSH_CONFIG = ${JSON.stringify(
-    { bridge: `http://127.0.0.1:${DEFAULT_PORT}`, token },
-    null,
-    2,
-  )};\n`;
-  fs.writeFileSync(path.join(EXT_DIR, 'config.js'), config);
-  return { token, dir: EXT_DIR };
 }
 
 const help = `dshedge — control the user's Microsoft Edge over CDP
@@ -1171,7 +1049,7 @@ async function main() {
     }
 
     case 'version': {
-      process.stdout.write('dshedge 1.3.0\n');
+      process.stdout.write('dshedge 2.0.0\n');
       return;
     }
 

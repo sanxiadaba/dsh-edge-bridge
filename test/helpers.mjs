@@ -84,7 +84,6 @@ export async function createHarness() {
     DSH_EDGE_BRIDGE_PORT: String(bridgePort),
     DSH_EDGE_CDP_PORT: String(cdpPort),
     DSH_EDGE_LIVE_CDP_PORT: String(livePort),
-    DSH_EDGE_EXTENSION: '0',
   };
   return { temp, env };
 }

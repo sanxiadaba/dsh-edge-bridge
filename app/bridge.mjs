@@ -6,7 +6,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { EventEmitter } from 'node:events';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
@@ -23,16 +22,12 @@ const DOWNLOADS_DIR = path.join(DATA_DIR, 'downloads');
 const LOG_DIR = path.join(DATA_DIR, 'logs');
 const LOG_FILE = path.join(LOG_DIR, 'bridge.log');
 const STATE_FILE = path.join(DATA_DIR, 'state.json');
-const EXT_DIR = path.join(DATA_DIR, 'extension');
-const EXT_TOKEN_FILE = path.join(DATA_DIR, 'extension-token');
-const EXT_PEM = path.join(DATA_DIR, 'extension.pem');
-const EXT_CRX = path.join(DATA_DIR, 'extension.crx');
 const LIVE_CDP_PORT = Number(process.env.DSH_EDGE_LIVE_CDP_PORT || 9449);
 
 const BRIDGE_PORT = Number(process.env.DSH_EDGE_BRIDGE_PORT || 9333);
 const CDP_PORT = Number(process.env.DSH_EDGE_CDP_PORT || 9334);
 const CDP_ORIGIN = `http://127.0.0.1:${CDP_PORT}`;
-const VERSION = '1.3.0';
+const VERSION = '2.0.0';
 const stateToken = crypto.randomBytes(24).toString('hex');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -41,32 +36,10 @@ function isInternalTargetUrl(url) {
   return /^(edge|chrome|devtools|chrome-extension|extension):/i.test(String(url || ''));
 }
 
-for (const dir of [DATA_DIR, PROFILE_DIR, SHOTS_DIR, DOWNLOADS_DIR, LOG_DIR, EXT_DIR]) {
+for (const dir of [DATA_DIR, PROFILE_DIR, SHOTS_DIR, DOWNLOADS_DIR, LOG_DIR]) {
   fs.mkdirSync(dir, { recursive: true });
 }
 
-let EXT_TOKEN = '';
-try {
-  EXT_TOKEN = fs.readFileSync(EXT_TOKEN_FILE, 'utf8').trim();
-} catch {
-  /* create below */
-}
-if (!EXT_TOKEN) {
-  EXT_TOKEN = crypto.randomBytes(24).toString('hex');
-  fs.writeFileSync(EXT_TOKEN_FILE, EXT_TOKEN);
-}
-
-let EXT_ID = '';
-try {
-  const key = crypto.createPublicKey(fs.readFileSync(EXT_PEM));
-  const der = key.export({ type: 'spki', format: 'der' });
-  const hash = crypto.createHash('sha256').update(der).digest();
-  for (const byte of hash.subarray(0, 16)) {
-    EXT_ID += String.fromCharCode(97 + (byte >> 4)) + String.fromCharCode(97 + (byte & 15));
-  }
-} catch {
-  /* no packed CRX yet */
-}
 try {
   if (fs.existsSync(LOG_FILE) && fs.statSync(LOG_FILE).size > 5 * 1024 * 1024) {
     fs.renameSync(LOG_FILE, `${LOG_FILE}.1`);
@@ -200,7 +173,6 @@ async function ensureEdge({
   cdpPort = CDP_PORT,
   restore = false,
   killOthers = false,
-  withExtension = true,
 } = {}) {
   const existing = await cdpVersion(cdpPort);
   if (existing) return existing;
@@ -226,9 +198,6 @@ async function ensureEdge({
     '--disable-features=msEdgeFirstRunExperience,CalculateNativeWinOcclusion,msEdgeSleepingTabs,msEdgeTabPreloading',
     '--start-maximized',
     '--window-size=1600,1000',
-    ...(withExtension && process.env.DSH_EDGE_EXTENSION === '1' && fs.existsSync(path.join(EXT_DIR, 'manifest.json'))
-      ? [`--disable-extensions-except=${EXT_DIR}`, `--load-extension=${EXT_DIR}`]
-      : []),
     ...(restore ? ['--restore-last-session'] : []),
     ...(headless ? ['--headless=new', '--hide-scrollbars'] : []),
     url || 'about:blank',
@@ -268,7 +237,6 @@ class Browser {
     label = 'automation',
     restore = false,
     killOthers = false,
-    withExtension = true,
   } = {}) {
     this.profileDir = profileDir;
     this.cdpPort = cdpPort;
@@ -276,7 +244,6 @@ class Browser {
     this.label = label;
     this.restore = restore;
     this.killOthers = killOthers;
-    this.withExtension = withExtension;
     this.pages = new Map();
     this.browserCdp = null;
     this.activeId = null;
@@ -306,7 +273,6 @@ class Browser {
       cdpPort: this.cdpPort,
       restore: this.restore,
       killOthers: this.killOthers,
-      withExtension: this.withExtension,
     });
     this.edgeInfo = version;
     const cdp = new Cdp(version.webSocketDebuggerUrl, { label: 'browser', timeout: 30000 });
@@ -683,309 +649,6 @@ class Browser {
   }
 }
 
-class ExtCdp extends EventEmitter {
-  constructor(ext, browserId, tabId) {
-    super();
-    this.ext = ext;
-    this.browserId = browserId;
-    this.tabId = tabId;
-    this.connected = true;
-  }
-
-  send(method, params = {}, opts = {}) {
-    return this.ext.command(
-      this.browserId,
-      { kind: 'cdp', tabId: this.tabId, method, params },
-      opts?.timeout ?? 30000,
-    );
-  }
-
-  close() {
-    this.connected = false;
-    this.emit('close');
-  }
-}
-
-// Controls Edge through the "DSH Edge Bridge" extension (chrome.debugger), which
-// works on the user's real, already-running browser instead of a separate profile.
-class ExtBridge {
-  constructor() {
-    this.clients = new Map();
-    this.pending = new Map();
-    this.nextId = 0;
-    this.activeBrowserId = null;
-  }
-
-  #client(browserId) {
-    let client = this.clients.get(browserId);
-    if (!client) {
-      client = {
-        id: browserId,
-        short: browserId.slice(0, 8),
-        lastSeen: 0,
-        version: '',
-        tabs: [],
-        queue: [],
-        waiter: null,
-        pages: new Map(),
-      };
-      this.clients.set(browserId, client);
-    }
-    return client;
-  }
-
-  #wake(client) {
-    if (!client.waiter || !client.queue.length) return;
-    const waiter = client.waiter;
-    client.waiter = null;
-    waiter(client.queue.shift());
-  }
-
-  #ingest(client, events) {
-    for (const event of events || []) {
-      if (!event || typeof event.tabId !== 'number') continue;
-      if (event.method === '__detached') {
-        this.detach(client.id, event.tabId, event.params?.reason);
-        continue;
-      }
-      const page = client.pages.get(event.tabId);
-      if (page?.cdp) page.cdp.emit('*', event.method, event.params || {});
-    }
-  }
-
-  poll(browserId, version, events) {
-    const client = this.#client(browserId);
-    client.lastSeen = Date.now();
-    if (version) client.version = version;
-    this.activeBrowserId = browserId;
-    this.#ingest(client, events);
-
-    for (const [id, other] of this.clients) {
-      if (id !== browserId && Date.now() - other.lastSeen > 3600000 && other.pages.size === 0) {
-        this.clients.delete(id);
-      }
-    }
-
-    if (client.queue.length) return Promise.resolve(client.queue.shift());
-
-    return new Promise((resolve) => {
-      const timer = setTimeout(() => {
-        if (client.waiter === finish) client.waiter = null;
-        resolve(null);
-      }, 15000);
-      const finish = (cmd) => {
-        clearTimeout(timer);
-        resolve(cmd);
-      };
-      if (client.waiter) client.waiter(null);
-      client.waiter = finish;
-    });
-  }
-
-  command(browserId, cmd, timeout = 30000) {
-    const client = this.clients.get(browserId);
-    if (!client) {
-      return Promise.reject(
-        new Error(
-          'the Edge extension is not connected. Run "dshedge live-install", load the extension in Edge, then retry.',
-        ),
-      );
-    }
-    const id = `x${++this.nextId}`;
-    const payload = { id, ...cmd };
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`extension command timed out: ${cmd.kind} ${cmd.method || ''}`.trim()));
-      }, timeout);
-      this.pending.set(id, { resolve, reject, timer });
-      client.queue.push(payload);
-      this.#wake(client);
-    });
-  }
-
-  result(message) {
-    const pending = this.pending.get(message.id);
-    if (!pending) return { ok: true, ignored: true };
-    this.pending.delete(message.id);
-    clearTimeout(pending.timer);
-    if (message.ok) pending.resolve(message.result);
-    else pending.reject(new Error(message.error || 'extension command failed'));
-    return { ok: true };
-  }
-
-  async listTabs(browserId) {
-    const ids = browserId ? [...this.clients.keys()].filter((id) => id === browserId || id.startsWith(browserId)) : [...this.clients.keys()];
-    const out = [];
-    for (const id of ids) {
-      const client = this.clients.get(id);
-      if (!client) continue;
-      if (!browserId && Date.now() - client.lastSeen > 45000) continue;
-      let tabs = client.tabs;
-      try {
-        tabs = (await this.command(id, { kind: 'tabs' }, 8000)) || [];
-        client.tabs = tabs;
-      } catch {
-        /* keep last known */
-      }
-      tabs.forEach((tab, index) => {
-        out.push({
-          ...tab,
-          index,
-          id: `${client.short}:${tab.tabId}`,
-          browser: client.id,
-          browserShort: client.short,
-          attached: client.pages.has(tab.tabId),
-        });
-      });
-    }
-    return out;
-  }
-
-  async #clientFor(browserId) {
-    const now = Date.now();
-    if (browserId) {
-      const match = [...this.clients.keys()].find((id) => id === browserId || id.startsWith(browserId));
-      if (match) return this.clients.get(match);
-    }
-    const fresh = [...this.clients.values()].filter((client) => now - client.lastSeen < 45000);
-    if (this.activeBrowserId) {
-      const active = fresh.find((client) => client.id === this.activeBrowserId);
-      if (active) return active;
-    }
-    return fresh[0] || [...this.clients.values()][0] || null;
-  }
-
-  async resolve(ref, browserId) {
-    const clients = [...this.clients.keys()];
-    if (!clients.length) {
-      throw new Error(
-        'the Edge extension is not connected. Run "dshedge live-install" and load the extracted extension in Edge (edge://extensions).',
-      );
-    }
-    await this.listTabs(browserId).catch(() => null);
-
-    let client = null;
-    let tab = null;
-    let tabId = null;
-
-    if (typeof ref === 'string' && ref.includes(':')) {
-      const [short, rest] = ref.split(':');
-      client = [...this.clients.values()].find((c) => c.id.startsWith(short));
-      tabId = Number(rest);
-    } else {
-      client = await this.#clientFor(browserId);
-      if (!client) throw new Error('the Edge extension is not connected');
-      if (ref === undefined || ref === null || ref === '' || ref === 'active') {
-        tab = client.tabs.find((t) => t.active) || client.tabs[0];
-      } else if (/^\d+$/.test(String(ref))) {
-        const n = Number(ref);
-        if (client.tabs[n]) tab = client.tabs[n];
-        else tab = client.tabs.find((t) => t.tabId === n);
-      } else {
-        tab = client.tabs.find((t) => (t.title || '').includes(String(ref)) || (t.url || '').includes(String(ref)));
-      }
-      tabId = tab?.tabId;
-    }
-
-    if (!client) throw new Error(`no Edge extension client matches: ${ref}`);
-    if (!tabId) {
-      const list = client.tabs.map((t, i) => `${i}:${t.title || t.url}`).join(' | ');
-      throw new Error(`live tab not found: ${ref}. Available: ${list}`);
-    }
-    return this.ensurePage(client.id, tabId);
-  }
-
-  async ensurePage(browserId, tabId) {
-    const client = this.clients.get(browserId);
-    if (!client) throw new Error('the Edge extension is not connected');
-    const existing = client.pages.get(tabId);
-    if (existing?.connected) return existing;
-
-    await this.command(browserId, { kind: 'attach', tabId }, 15000);
-    let tab = client.tabs.find((t) => t.tabId === tabId);
-    if (!tab) {
-      const tabs = await this.command(browserId, { kind: 'tabs' }, 8000).catch(() => []);
-      client.tabs = tabs || [];
-      tab = client.tabs.find((t) => t.tabId === tabId);
-    }
-
-    const cdp = new ExtCdp(this, browserId, tabId);
-    const page = new PageSession({
-      target: { id: `${client.short}:${tabId}`, url: tab?.url || '', title: tab?.title || '' },
-      cdp,
-      log,
-    });
-    page.live = true;
-    page.ext = { browserId, tabId };
-    page.activate = () => this.command(browserId, { kind: 'activate', tabId }, 8000);
-    page.defaultScreenshotPath = () =>
-      path.join(SHOTS_DIR, `live-${new Date().toISOString().replace(/[:.]/g, '-')}.png`);
-    cdp.on('close', () => {
-      if (client.pages.get(tabId) === page) client.pages.delete(tabId);
-    });
-    await page.enable();
-    client.pages.set(tabId, page);
-    return page;
-  }
-
-  detach(browserId, tabId, reason) {
-    const client = this.clients.get(browserId);
-    const page = client?.pages.get(tabId);
-    if (page) {
-      page.dispose();
-      client.pages.delete(tabId);
-      if (reason) log(`extension detached tab ${tabId}: ${reason}`);
-    }
-  }
-
-  async detachTab(ref, browserId) {
-    const page = await this.resolve(ref, browserId);
-    const { browserId: id, tabId } = page.ext;
-    await this.command(id, { kind: 'detach', tabId }, 8000).catch(() => {});
-    this.detach(id, tabId, 'requested');
-    return { ok: true, tab: page.id };
-  }
-
-  async activateTab(ref, browserId) {
-    const page = await this.resolve(ref, browserId);
-    await page.activate();
-    return { ok: true, tab: page.id };
-  }
-
-  async newTab(url, { active = true, browserId } = {}) {
-    const client = await this.#clientFor(browserId);
-    if (!client) throw new Error('the Edge extension is not connected');
-    const result = await this.command(client.id, { kind: 'new', url, active }, 15000);
-    await this.listTabs(client.id).catch(() => {});
-    const tab = client.tabs.find((t) => t.tabId === result?.tabId);
-    return { tab: tab ? `${client.short}:${tab.tabId}` : `${client.short}:${result?.tabId}`, tabs: await this.listTabs(client.id) };
-  }
-
-  async closeTab(ref, browserId) {
-    const page = await this.resolve(ref, browserId);
-    const { browserId: id, tabId } = page.ext;
-    this.detach(id, tabId, 'closing');
-    await this.command(id, { kind: 'close', tabId }, 8000);
-    return { ok: true, closed: page.id, tabs: await this.listTabs(id) };
-  }
-
-  status() {
-    return [...this.clients.values()].map((client) => ({
-      browser: client.id,
-      short: client.short,
-      version: client.version,
-      lastSeen: client.lastSeen,
-      connected: Date.now() - client.lastSeen < 30000,
-      tabs: client.tabs.length,
-      attached: client.pages.size,
-      active: client.id === this.activeBrowserId,
-    }));
-  }
-}
-
-const ext = new ExtBridge();
-
 const browser = new Browser();
 const liveBrowser = new Browser({
   profileDir: DAILY_PROFILE,
@@ -993,7 +656,6 @@ const liveBrowser = new Browser({
   label: 'live',
   restore: true,
   killOthers: true,
-  withExtension: false,
 });
 
 async function resolvePage(body) {
@@ -1479,44 +1141,6 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  if (url.pathname === '/ext-update.xml') {
-    let version = '1.3.0';
-    try {
-      version = JSON.parse(fs.readFileSync(path.join(EXT_DIR, 'manifest.json'), 'utf8')).version || version;
-    } catch {
-      /* keep default */
-    }
-    if (!EXT_ID || !fs.existsSync(EXT_CRX)) {
-      sendJson(res, 404, { ok: false, error: { message: 'extension.crx is not packed yet' } });
-      return;
-    }
-    const xml =
-      `<?xml version='1.0' encoding='UTF-8'?>\n` +
-      `<gupdate xmlns='http://www.google.com/update2/response' protocol='2.0'>\n` +
-      `  <app appid='${EXT_ID}'>\n` +
-      `    <updatecheck codebase='http://127.0.0.1:${BRIDGE_PORT}/ext.crx' version='${version}' />\n` +
-      `  </app>\n` +
-      `</gupdate>\n`;
-    res.writeHead(200, { 'content-type': 'application/xml; charset=utf-8', 'cache-control': 'no-store' });
-    res.end(xml);
-    return;
-  }
-
-  if (url.pathname === '/ext.crx') {
-    if (!fs.existsSync(EXT_CRX)) {
-      sendJson(res, 404, { ok: false, error: { message: 'extension.crx is not packed yet' } });
-      return;
-    }
-    const buffer = fs.readFileSync(EXT_CRX);
-    res.writeHead(200, {
-      'content-type': 'application/x-chrome-extension',
-      'content-length': buffer.length,
-      'cache-control': 'no-store',
-    });
-    res.end(buffer);
-    return;
-  }
-
   if (url.pathname === '/health') {
     const edgeVersion = await cdpVersion(CDP_PORT).catch(() => null);
     const liveVersion = await cdpVersion(LIVE_CDP_PORT).catch(() => null);
@@ -1536,36 +1160,6 @@ const server = http.createServer(async (req, res) => {
         profile: DAILY_PROFILE,
       },
     });
-    return;
-  }
-
-  if (url.pathname.startsWith('/ext/')) {
-    if (!tokenMatches(req.headers['x-dsh-ext-token'], EXT_TOKEN)) {
-      sendJson(res, 401, { ok: false, error: { message: 'invalid or missing x-dsh-ext-token' } });
-      return;
-    }
-    let extBody;
-    try {
-      extBody = await readBody(req);
-    } catch (err) {
-      sendJson(res, 400, { ok: false, error: { message: err.message } });
-      return;
-    }
-    if (url.pathname === '/ext/poll') {
-      const command = await ext.poll(extBody.browserId || 'unknown', extBody.version, extBody.events);
-      if (!command) {
-        res.writeHead(204);
-        res.end();
-        return;
-      }
-      sendJson(res, 200, command);
-      return;
-    }
-    if (url.pathname === '/ext/result') {
-      sendJson(res, 200, ext.result(extBody));
-      return;
-    }
-    sendJson(res, 404, { ok: false, error: { message: `unknown extension endpoint: ${url.pathname}` } });
     return;
   }
 

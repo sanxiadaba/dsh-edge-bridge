@@ -52,13 +52,27 @@ $cmd = @"
 "$node" "$cli" %*
 exit /b %ERRORLEVEL%
 "@
-Set-Content -Path (Join-Path $npmBin 'dshedge.cmd') -Value $cmd -Encoding ASCII
+Set-Content -Path (Join-Path $npmBin 'dshedge.cmd') -Value $cmd -Encoding OEM
 
 $ps1 = @"
 & "$node" "$cli" @args
 exit `$LASTEXITCODE
 "@
 Set-Content -Path (Join-Path $npmBin 'dshedge.ps1') -Value $ps1 -Encoding UTF8
+
+$mcp = Join-Path $app 'mcp.mjs'
+$mcpCmd = @"
+@echo off
+"$node" "$mcp" %*
+exit /b %ERRORLEVEL%
+"@
+Set-Content -Path (Join-Path $npmBin 'dshedge-mcp.cmd') -Value $mcpCmd -Encoding OEM
+
+$mcpPs1 = @"
+& "$node" "$mcp" @args
+exit `$LASTEXITCODE
+"@
+Set-Content -Path (Join-Path $npmBin 'dshedge-mcp.ps1') -Value $mcpPs1 -Encoding UTF8
 
 $mode = if ($Copy) { 'copied' } else { 'linked to this checkout' }
 Write-Host ''
