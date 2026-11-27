@@ -11,12 +11,16 @@ const basic = page(
   `
   <h1 id="title">Basic Fixture</h1>
   <button id="btn" onmouseover="this.dataset.hover='1'" onclick="document.getElementById('out').textContent='clicked'">Click me</button>
+  <button id="disabled" disabled>Disabled</button>
+  <input id="hidden" style="display:none">
+  <div id="plain">plain text</div>
   <div id="out">idle</div>
   <input id="name" placeholder="name">
   <input id="number" type="number" value="42">
   <select id="choice"><option value="a">Alpha</option><option value="b">Beta</option></select>
   <textarea id="notes"></textarea>
   <a id="next" href="/page2">Next page</a>
+  <a id="popup" href="/page2" target="_blank">Popup</a>
   <my-widget></my-widget>
   <iframe id="frame" title="inner" srcdoc="<title>Inside</title><h1 id='inside'>Frame Inside</h1><button id='frame-btn'>Frame Button</button>"></iframe>
   <script>

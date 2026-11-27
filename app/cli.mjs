@@ -4,9 +4,12 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import net from 'node:net';
 import crypto from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+
+import { VERSION } from './version.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BRIDGE = path.join(__dirname, 'bridge.mjs');
@@ -14,7 +17,6 @@ const HOME = os.homedir();
 const DATA_DIR = process.env.DSH_EDGE_DATA || path.join(HOME, '.dsh', 'browser');
 const STATE_FILE = path.join(DATA_DIR, 'state.json');
 const DEFAULT_PORT = Number(process.env.DSH_EDGE_BRIDGE_PORT || 9333);
-const VERSION = '2.0.0';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const BOOL_FLAGS = new Set([
@@ -142,16 +144,47 @@ async function ensureBridge() {
   });
   child.unref();
 
-  const deadline = Date.now() + 15000;
+  const started = Date.now();
+  const deadline = started + 15000;
+  let checkedPort = false;
   while (Date.now() < deadline) {
     await sleep(150);
     const fresh = readState();
     if (fresh?.port && (await health(fresh.port))) return fresh;
+    if (!checkedPort && Date.now() - started > 3000) {
+      checkedPort = true;
+      let pidAlive = false;
+      if (fresh?.pid) {
+        try {
+          process.kill(fresh.pid, 0);
+          pidAlive = true;
+        } catch {
+          pidAlive = false;
+        }
+      }
+      if (!pidAlive && (await portInUse(fresh?.port || DEFAULT_PORT))) {
+        throw new Error(`bridge port ${fresh?.port || DEFAULT_PORT} is already in use by another process`);
+      }
+    }
   }
   throw new Error(
     `bridge did not start on port ${DEFAULT_PORT}. Check ${path.join(DATA_DIR, 'logs', 'bridge.log')} ` +
       'or run "dshedge status".',
   );
+}
+
+function portInUse(port) {
+  return new Promise((resolve) => {
+    const socket = net.connect({ host: '127.0.0.1', port: Number(port) });
+    const done = (value) => {
+      socket.destroy();
+      resolve(value);
+    };
+    socket.setTimeout(500);
+    socket.once('connect', () => done(true));
+    socket.once('error', () => done(false));
+    socket.once('timeout', () => done(false));
+  });
 }
 
 async function rawCall(state, pathname, body = {}, timeout = 180000) {
@@ -173,7 +206,9 @@ async function rawCall(state, pathname, body = {}, timeout = 180000) {
 }
 
 async function call(pathname, body = {}, flags = {}) {
-  if (flags.session) body.session = String(flags.session);
+  // `--session` is the bridge session. A CDP flat session is a different id
+  // and travels as `sessionId`; mixing them would target the wrong session.
+  if (flags.session && pathname !== '/cdp') body.session = String(flags.session);
   if (flags.live && pathname !== '/ensure' && pathname !== '/shutdown') {
     body.live = true;
   }
@@ -274,6 +309,7 @@ LIFECYCLE
   start [url] [--headless]       Start the bridge and Edge (idempotent)
   stop [--edge|--all]            Stop the bridge; --edge also closes Edge
   status                         Show bridge, Edge and tab state
+  version                        Print the CLI version
   profile [--open]               Print the automation profile path
   tabs                           List tabs (index, id, title, url, owner)
   new <url>                      Open a new tab
@@ -341,6 +377,7 @@ COMMON FLAGS
   --tab <id|8-char-id|url-substring|index|active>  Target tab
   --uid <eN>                                   Element ref from snapshot
   --session <id>                               Session for tab routing and leases
+  --cdp-session <id>                           Raw CDP flat session (cdp command)
   --frame <id|url-substring>                   iframe for eval/text/html/wait
   --json                                       Machine-readable output
   --timeout <ms>                               Request timeout
@@ -400,12 +437,14 @@ async function main() {
     case 'stop':
     case 'shutdown': {
       const state = readState();
+      const closeEdge = Boolean(flags.edge || flags.all);
       if (!state?.port) {
+        // Even with no state file, --all should still close the automation Edge.
+        if (closeEdge) killAutomationEdge();
         if (flags.json) process.stdout.write(JSON.stringify({ ok: true, stopped: false, reason: 'not running' }) + '\n');
         else process.stdout.write('bridge is not running\n');
         return;
       }
-      const closeEdge = Boolean(flags.edge || flags.all);
       try {
         const data = await rawCall(state, '/shutdown', { closeEdge }, 5000);
         for (let i = 0; i < 30; i++) {
@@ -429,21 +468,26 @@ async function main() {
         if (live?.pid === state.pid) {
           try {
             process.kill(state.pid);
-            process.stdout.write('bridge process killed\n');
+            if (flags.json) process.stdout.write(JSON.stringify({ ok: true, stopped: true, killed: true }) + '\n');
+            else process.stdout.write('bridge process killed\n');
           } catch {
-            process.stdout.write('bridge was not running\n');
+            if (flags.json) process.stdout.write(JSON.stringify({ ok: true, stopped: true, killed: false }) + '\n');
+            else process.stdout.write('bridge was not running\n');
           }
           return;
         }
         if (!Number.isInteger(Number(state.pid)) || !pidIsBridge(state.pid)) {
-          process.stdout.write('bridge is not running (stale state)\n');
+          if (flags.json) process.stdout.write(JSON.stringify({ ok: true, stopped: false, reason: 'stale state' }) + '\n');
+          else process.stdout.write('bridge is not running (stale state)\n');
           return;
         }
         try {
           process.kill(state.pid);
-          process.stdout.write('bridge process killed\n');
+          if (flags.json) process.stdout.write(JSON.stringify({ ok: true, stopped: true, killed: true }) + '\n');
+          else process.stdout.write('bridge process killed\n');
         } catch {
-          process.stdout.write('bridge was not running\n');
+          if (flags.json) process.stdout.write(JSON.stringify({ ok: true, stopped: true, killed: false }) + '\n');
+          else process.stdout.write('bridge was not running\n');
         }
       }
       return;
@@ -548,7 +592,10 @@ async function main() {
     case 'activate':
     case 'use': {
       if (!pos[0] && !flags.tab) throw new Error('activate needs a tab');
-      const data = await call('/tabs/activate', { tab: pos[0] ?? flags.tab }, flags);
+      const data = await call('/tabs/activate', {
+        tab: pos[0] ?? flags.tab,
+        force: Boolean(flags.force),
+      }, flags);
       emit(flags, data, () => process.stdout.write('activated\n'));
       return;
     }
@@ -605,7 +652,11 @@ async function main() {
       }
       const body = { tab: flags.tab, action };
       for (const key of ['width', 'height', 'left', 'top']) {
-        if (flags[key] !== undefined) body[key] = Number(flags[key]);
+        if (flags[key] !== undefined) {
+          const n = Number(flags[key]);
+          if (!Number.isFinite(n) || n < 0) throw new Error(`--${key} must be a non-negative number`);
+          body[key] = n;
+        }
       }
       const data = await call('/window', body, flags);
       emit(flags, data, (d) => {
@@ -931,6 +982,7 @@ async function main() {
         action,
         key,
         value,
+        force: Boolean(flags.force),
       }, flags);
       emit(flags, data, (d) => {
         if (['set', 'remove', 'clear'].includes(action)) process.stdout.write('ok\n');
@@ -1035,7 +1087,7 @@ async function main() {
         tab: flags.tab === 'browser' ? 'browser' : flags.tab,
         method: pos[0],
         params,
-        sessionId: flags.session,
+        sessionId: flags['cdp-session'],
         timeout: Number(flags.timeout || 120000),
       }, flags);
       emit(flags, data, (d) => process.stdout.write(JSON.stringify(d.result, null, 2) + '\n'));

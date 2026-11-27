@@ -286,6 +286,7 @@ export class PageSession {
     this.network = new Map();
     this.dialogs = [];
     this.pendingDialog = null;
+    this.lastDialog = null;
     this.dialogPolicy = 'dismiss';
     this.downloads = [];
     this.deviceMetrics = null;
@@ -431,6 +432,7 @@ export class PageSession {
           url: params.url,
         };
         this.dialogs.push(dialog);
+        this.lastDialog = dialog;
         if (this.dialogs.length > 200) this.dialogs.shift();
         this.pendingDialog = dialog;
         const policy = this.dialogPolicy;
@@ -609,16 +611,15 @@ export class PageSession {
     }
     if (live) {
       this.url = live.url || this.url;
-      this.title = live.title || this.title;
+      this.title = live.title ?? '';
     }
+    const dialog = this.pendingDialog || this.lastDialog;
     return {
       url: this.url,
       title: this.title,
       ready: live?.ready || null,
       generation: this.refs.generation,
-      dialog: this.pendingDialog
-        ? { type: this.pendingDialog.type, message: String(this.pendingDialog.message || '').slice(0, 200) }
-        : null,
+      dialog: dialog ? { type: dialog.type, message: String(dialog.message || '').slice(0, 200) } : null,
     };
   }
 
@@ -782,34 +783,45 @@ export class PageSession {
     return { tab: this.id, url: this.url, title: this.title, reloaded: true, ignoreCache };
   }
 
-  async elementInfo(selector, { scroll = true } = {}) {
-    const expr = selectorExpression(selector);
-    return this.evaluate(`(() => {
-      const el = ${expr};
-      if (!el) return null;
-      if (${scroll ? 'true' : 'false'}) el.scrollIntoView({ block: 'center', inline: 'center' });
-      const r = el.getBoundingClientRect();
-      const root = el.getRootNode ? el.getRootNode() : document;
-      const x = r.left + r.width / 2;
-      const y = r.top + r.height / 2;
-      const top = root && root.elementFromPoint ? root.elementFromPoint(x, y) : document.elementFromPoint(x, y);
-      return {
-        tag: el.tagName,
-        id: el.id || '',
-        cls: el.className ? String(el.className).slice(0, 120) : '',
-        text: String(el.innerText || el.value || el.getAttribute('aria-label') || '').slice(0, 160),
-        x, y, w: r.width, h: r.height,
-        visible: r.width > 0 && r.height > 0,
-        covered: Boolean(top && top !== el && !el.contains(top) && !top.contains(el)),
-        topTag: top ? top.tagName : null,
-      };
-    })()`);
+  // Resolve any selector to a DOM node and run the exact same actionability
+  // probe used for uid refs. The selector path must not be a bypass.
+  async selectorTarget(selector) {
+    let evaluated;
+    try {
+      evaluated = await this.cdp.send('Runtime.evaluate', {
+        expression: selectorExpression(selector),
+        returnByValue: false,
+        userGesture: true,
+      });
+    } catch (err) {
+      throw actionError('SELECTOR_ERROR', `${selector}: ${err.message}`);
+    }
+    if (evaluated.exceptionDetails) {
+      throw actionError('SELECTOR_ERROR', `${selector}: ${formatException(evaluated.exceptionDetails)}`);
+    }
+    const objectId = evaluated.result?.objectId;
+    if (!objectId) throw actionError('NOT_FOUND', `element not found: ${selector}`);
+    try {
+      const info = await this.#callOn(objectId, ACTIONABILITY_FN);
+      if (info.exceptionDetails || !info.result?.value) {
+        throw actionError('NOT_FOUND', `element not found or detached: ${selector}`);
+      }
+      return { objectId, info: { ...info.result.value, selector } };
+    } catch (err) {
+      await this.cdp.send('Runtime.releaseObject', { objectId }).catch(() => {});
+      throw err;
+    }
+  }
+
+  async releaseObject(objectId) {
+    if (objectId) await this.cdp.send('Runtime.releaseObject', { objectId }).catch(() => {});
   }
 
   async click({ selector, uid, x, y, button = 'left', count = 1, modifiers = 0, force = false } = {}) {
     this.assertNoDialog();
     let info = null;
     let objectId = null;
+    let release = null;
     if (uid) {
       const resolved = await this.resolveUid(uid);
       objectId = resolved.objectId;
@@ -822,14 +834,15 @@ export class PageSession {
       x = info.x;
       y = info.y;
     } else if (selector) {
-      info = await this.elementInfo(selector);
-      if (!info) throw new Error(`element not found: ${selector}`);
-      if (!info.visible) throw new Error(`element is not visible: ${selector}`);
-      if (info.covered && !force) throw actionError('OBSCURED', `element is covered by another element: ${selector}`);
+      const target = await this.selectorTarget(selector);
+      objectId = target.objectId;
+      release = objectId;
+      info = target.info;
       if (force) {
-        await this.evaluate(`(() => { const el = ${selectorExpression(selector)}; el.click(); return true; })()`);
+        await this.#callOn(objectId, 'function () { this.click(); return true; }');
         return { ok: true, forced: true, tab: this.id, element: info };
       }
+      this.assertActionable(info, { force });
       x = info.x;
       y = info.y;
     }
@@ -858,6 +871,8 @@ export class PageSession {
         return { ok: true, tab: this.id, x, y, button, element: info, dialogPending: true };
       }
       throw err;
+    } finally {
+      await this.releaseObject(release);
     }
     return {
       ok: true,
@@ -876,53 +891,65 @@ export class PageSession {
   async hover({ selector, uid, x, y, modifiers = 0 } = {}) {
     this.assertNoDialog();
     let info = null;
+    let objectId = null;
     if (uid) {
       info = await this.elementInfoByUid(uid);
       this.assertActionable(info);
       x = info.x;
       y = info.y;
     } else if (selector) {
-      info = await this.elementInfo(selector);
-      if (!info) throw new Error(`element not found: ${selector}`);
+      const target = await this.selectorTarget(selector);
+      objectId = target.objectId;
+      info = target.info;
+      this.assertActionable(info);
       x = info.x;
       y = info.y;
     }
-    if (typeof x !== 'number' || typeof y !== 'number') throw new Error('hover needs a selector, uid or x/y coordinates');
-    await this.cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', modifiers });
-    return { ok: true, tab: this.id, x, y, ...(uid ? { uid } : {}), element: info };
+    try {
+      if (typeof x !== 'number' || typeof y !== 'number') throw new Error('hover needs a selector, uid or x/y coordinates');
+      await this.cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', modifiers });
+      return { ok: true, tab: this.id, x, y, ...(uid ? { uid } : {}), element: info };
+    } finally {
+      await this.releaseObject(objectId);
+    }
   }
 
   async type({ selector, uid, text = '', clear = false, submit = false, delay = 0 } = {}) {
     this.assertNoDialog();
+    let objectId = null;
     if (uid) {
       const resolved = await this.resolveUid(uid);
       const info = await this.elementInfoByUid(uid);
       this.assertActionable(info, { editable: true });
       await this.cdp.send('DOM.focus', { backendNodeId: resolved.ref.backendNodeId });
     } else if (selector) {
-      const focused = await this.evaluate(`(() => {
-        const el = ${selectorExpression(selector)};
-        if (!el) return false;
-        el.focus();
-        try { if (el.select) el.select(); } catch { /* number/date inputs reject select() */ }
+      const target = await this.selectorTarget(selector);
+      objectId = target.objectId;
+      this.assertActionable(target.info, { editable: true });
+      await this.#callOn(objectId, `function () {
+        this.focus();
+        try { if (this.select) this.select(); } catch { /* number/date inputs reject select() */ }
         return true;
-      })()`);
-      if (!focused) throw new Error(`element not found: ${selector}`);
+      }`);
     }
-    if (clear) {
-      await this.press('Control+a');
-      await this.press('Backspace');
-    }
-    if (delay > 0) {
-      for (const ch of text) {
-        await this.cdp.send('Input.insertText', { text: ch });
-        await sleep(delay);
+    try {
+      if (clear) {
+        await this.press('Control+a');
+        await this.press('Backspace');
       }
-    } else {
-      await this.cdp.send('Input.insertText', { text });
+      if (delay > 0) {
+        for (const ch of text) {
+          await this.cdp.send('Input.insertText', { text: ch });
+          await sleep(delay);
+        }
+      } else {
+        await this.cdp.send('Input.insertText', { text });
+      }
+      if (submit) await this.press('Enter');
+      return { ok: true, tab: this.id, length: text.length, submitted: Boolean(submit) };
+    } finally {
+      await this.releaseObject(objectId);
     }
-    if (submit) await this.press('Enter');
-    return { ok: true, tab: this.id, length: text.length, submitted: Boolean(submit) };
   }
 
   async press(keys) {
@@ -966,30 +993,36 @@ export class PageSession {
 
   async scroll({ x, y, deltaX = 0, deltaY = 0, selector, uid } = {}) {
     this.assertNoDialog();
+    let objectId = null;
     if (uid) {
       const info = await this.elementInfoByUid(uid);
       this.assertActionable(info);
       x = info.x;
       y = info.y;
     } else if (selector) {
-      const info = await this.elementInfo(selector);
-      if (!info) throw new Error(`element not found: ${selector}`);
-      x = info.x;
-      y = info.y;
+      const target = await this.selectorTarget(selector);
+      objectId = target.objectId;
+      this.assertActionable(target.info);
+      x = target.info.x;
+      y = target.info.y;
     }
-    if (typeof x !== 'number' || typeof y !== 'number') {
-      const vp = await this.evaluate('({ x: innerWidth / 2, y: innerHeight / 2 })', { awaitPromise: false });
-      x = vp.x;
-      y = vp.y;
+    try {
+      if (typeof x !== 'number' || typeof y !== 'number') {
+        const vp = await this.evaluate('({ x: innerWidth / 2, y: innerHeight / 2 })', { awaitPromise: false });
+        x = vp.x;
+        y = vp.y;
+      }
+      await this.cdp.send('Input.dispatchMouseEvent', {
+        type: 'mouseWheel',
+        x,
+        y,
+        deltaX,
+        deltaY,
+      });
+      return { ok: true, tab: this.id, x, y, deltaX, deltaY };
+    } finally {
+      await this.releaseObject(objectId);
     }
-    await this.cdp.send('Input.dispatchMouseEvent', {
-      type: 'mouseWheel',
-      x,
-      y,
-      deltaX,
-      deltaY,
-    });
-    return { ok: true, tab: this.id, x, y, deltaX, deltaY };
   }
 
   async waitFor({ selector, fn, timeout = 15000, interval = 150, frame } = {}) {
@@ -1006,10 +1039,9 @@ export class PageSession {
           if (ok) return { ok: true, tab: this.id, selector, elapsed: timeout - (deadline - Date.now()) };
         } else if (fn) {
           const trimmed = fn.trim();
-          // Evaluate the expression once; if it yields a function, call it.
-          // Guessing from "=>" made expressions containing that string run as
-          // an IIFE and fail forever.
-          const expr = `(() => { const v = (${trimmed}); return typeof v === 'function' ? Boolean(v()) : Boolean(v); })()`;
+          // Evaluate the expression once; if it yields a function, call it,
+          // and await either result. Boolean(Promise) would be an instant true.
+          const expr = `(async () => { let v = (${trimmed}); if (typeof v === 'function') v = v(); return Boolean(await v); })()`;
           const ok = await this.evaluate(expr, { awaitPromise: true, timeout: 5000, frame });
           if (ok) return { ok: true, tab: this.id, fn, elapsed: timeout - (deadline - Date.now()) };
         } else {
@@ -1225,7 +1257,7 @@ export class PageSession {
       nodes: lines.length,
       totalNodes: rendered.total,
       maxNodes,
-      truncated: rendered.truncated || (find ? lines.length < rendered.lines.length : false),
+      truncated: rendered.truncated,
       generation: this.refs.generation,
       ...(find ? { find } : {}),
     };
@@ -1320,12 +1352,13 @@ export class PageSession {
 
   assertActionable(info, { force = false, editable = false } = {}) {
     if (force) return;
-    if (!info.visible) throw actionError('NOT_VISIBLE', `element ${info.uid || ''} is not visible`);
-    if (!info.stable) throw actionError('NOT_STABLE', `element ${info.uid || ''} is still moving`);
-    if (!info.hit) throw actionError('OBSCURED', `element ${info.uid || ''} is covered by another element`);
-    if (info.disabled) throw actionError('DISABLED', `element ${info.uid || ''} is disabled`);
+    const label = info.uid || info.selector || 'element';
+    if (!info.visible) throw actionError('NOT_VISIBLE', `${label} is not visible`);
+    if (!info.stable) throw actionError('NOT_STABLE', `${label} is still moving`);
+    if (!info.hit) throw actionError('OBSCURED', `${label} is covered by another element`);
+    if (info.disabled) throw actionError('DISABLED', `${label} is disabled`);
     if (editable && !info.editable) {
-      throw actionError('NOT_EDITABLE', `element ${info.uid || ''} is not an editable field`);
+      throw actionError('NOT_EDITABLE', `${label} is not an editable field`);
     }
   }
 

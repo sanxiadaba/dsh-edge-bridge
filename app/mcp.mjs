@@ -12,11 +12,12 @@ import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
+import { VERSION } from './version.mjs';
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DATA_DIR = process.env.DSH_EDGE_DATA || path.join(os.homedir(), '.dsh', 'browser');
 const STATE_FILE = path.join(DATA_DIR, 'state.json');
 const BRIDGE = path.join(__dirname, 'bridge.mjs');
-const VERSION = '2.0.0';
 const SESSION = process.env.DSH_EDGE_SESSION || `mcp-${process.pid}`;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -81,7 +82,14 @@ async function call(pathname, body = {}, timeout = 180000) {
   throw new Error('bridge rejected the token twice');
 }
 
-const tabSchema = { type: 'string', description: 'Tab id, id prefix, index, URL/title substring, or "active".' };
+const tabSchema = {
+  type: 'string',
+  description: 'Tab id, id prefix, index, URL/title substring, or "active". With live:true this is a daily-profile tab.',
+};
+const liveSchema = {
+  type: 'boolean',
+  description: 'Operate on the user’s daily Edge profile instead of the automation profile.',
+};
 
 const TOOLS = [
   {
@@ -252,12 +260,19 @@ function textResult(text, isError = false) {
   return { content: [{ type: 'text', text }], ...(isError ? { isError: true } : {}) };
 }
 
+// Every page-scoped tool can target the daily profile; browser_tabs already
+// declares its own live flag.
+for (const tool of TOOLS) {
+  if (tool.name !== 'browser_tabs') tool.inputSchema.properties.live = liveSchema;
+}
+
 async function dispatch(name, args) {
   const base = args.tab ? { tab: args.tab } : {};
   switch (name) {
     case 'browser_snapshot': {
       const data = await call('/snapshot', {
         ...base,
+        live: Boolean(args.live),
         depth: args.depth,
         maxNodes: args.maxNodes,
         boxes: args.boxes,
@@ -291,6 +306,7 @@ async function dispatch(name, args) {
     case 'browser_screenshot': {
       const data = await call('/screenshot', {
         ...base,
+        live: Boolean(args.live),
         file: args.file ? path.resolve(args.file) : undefined,
         fullPage: Boolean(args.fullPage),
         selector: args.selector,
@@ -300,19 +316,48 @@ async function dispatch(name, args) {
       return textResult(`${data.path}\n${data.width}x${data.height} ${data.bytes} bytes`);
     }
     case 'browser_evaluate': {
-      const data = await call('/eval', { ...base, expression: args.expression, frame: args.frame });
+      const data = await call('/eval', {
+        ...base,
+        live: Boolean(args.live),
+        expression: args.expression,
+        frame: args.frame,
+      });
       return textResult(typeof data.value === 'string' ? data.value : JSON.stringify(data.value, null, 2));
     }
     case 'browser_wait':
-      return textResult(JSON.stringify(await call('/wait', { ...base, selector: args.selector, fn: args.fn, timeout: args.timeout }), null, 2));
+      return textResult(
+        JSON.stringify(
+          await call('/wait', {
+            ...base,
+            live: Boolean(args.live),
+            selector: args.selector,
+            fn: args.fn,
+            timeout: args.timeout,
+          }),
+          null,
+          2,
+        ),
+      );
     case 'browser_console': {
-      const data = await call('/console', { ...base, clear: args.clear, level: args.level, filter: args.filter });
+      const data = await call('/console', {
+        ...base,
+        live: Boolean(args.live),
+        clear: args.clear,
+        level: args.level,
+        filter: args.filter,
+      });
       return textResult(
         data.entries.map((e) => `[${e.level}] ${e.text}`).join('\n') + `\n(${data.count} entries)`,
       );
     }
     case 'browser_network': {
-      const data = await call('/network', { ...base, filter: args.filter, failedOnly: args.failedOnly, clear: args.clear });
+      const data = await call('/network', {
+        ...base,
+        live: Boolean(args.live),
+        filter: args.filter,
+        failedOnly: args.failedOnly,
+        clear: args.clear,
+      });
       return textResult(
         data.entries
           .map((e) => `${e.failed ? 'ERR' : e.status || '---'} ${e.method || ''} ${e.requestId} ${e.url}`)
@@ -320,11 +365,21 @@ async function dispatch(name, args) {
       );
     }
     case 'browser_network_body': {
-      const data = await call('/network/body', { ...base, requestId: args.requestId });
+      const data = await call('/network/body', {
+        ...base,
+        live: Boolean(args.live),
+        requestId: args.requestId,
+      });
       return textResult(data.body);
     }
     case 'browser_cdp': {
-      const data = await call('/cdp', { ...base, tab: args.tab === 'browser' ? 'browser' : args.tab, method: args.method, params: args.params || {} });
+      const data = await call('/cdp', {
+        ...base,
+        live: Boolean(args.live),
+        tab: args.tab === 'browser' ? 'browser' : args.tab,
+        method: args.method,
+        params: args.params || {},
+      });
       return textResult(JSON.stringify(data.result, null, 2));
     }
     default:
@@ -335,11 +390,13 @@ async function dispatch(name, args) {
 async function handle(message) {
   const { id, method, params } = message;
   if (method === 'initialize') {
+    const supported = ['2024-11-05', '2025-03-26', '2025-06-18'];
+    const requested = params?.protocolVersion;
     return {
       jsonrpc: '2.0',
       id,
       result: {
-        protocolVersion: params?.protocolVersion || '2025-06-18',
+        protocolVersion: supported.includes(requested) ? requested : '2025-06-18',
         capabilities: { tools: {} },
         serverInfo: { name: 'dshedge', version: VERSION },
         instructions:

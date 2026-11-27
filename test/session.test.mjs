@@ -38,9 +38,10 @@ test('sessions get independent active tabs and tab leases', { timeout: 120000 },
   assert.match(busy.stderr, /owned by session "beta"/);
   runOk(['click', '#btn', '--tab', t2, '--session', 'alpha', '--force'], harness.env);
 
-  // Each session remembers its own selected tab.
-  runOk(['activate', t1, '--session', 'alpha'], harness.env);
-  assert.equal(runOk(['tabs', '--session', 'alpha'], harness.env).json.tabs.find((t) => t.id === t1)?.active, true);
+  // Each session remembers its own selected tab. Alpha activates beta's tab
+  // with --force, so this is not a no-op on an already-selected tab.
+  runOk(['activate', t2, '--session', 'alpha', '--force'], harness.env);
+  assert.equal(runOk(['tabs', '--session', 'alpha'], harness.env).json.tabs.find((t) => t.id === t2)?.active, true);
   assert.equal(runOk(['tabs', '--session', 'beta'], harness.env).json.tabs.find((t) => t.id === t2)?.active, true);
 
   runOk(['close', t1, '--session', 'alpha'], harness.env);

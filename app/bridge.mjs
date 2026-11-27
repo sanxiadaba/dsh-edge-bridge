@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 
 import { Cdp, CdpError } from './cdp.mjs';
 import { PageSession } from './page.mjs';
+import { VERSION } from './version.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const HOME = os.homedir();
@@ -27,7 +28,6 @@ const LIVE_CDP_PORT = Number(process.env.DSH_EDGE_LIVE_CDP_PORT || 9449);
 const BRIDGE_PORT = Number(process.env.DSH_EDGE_BRIDGE_PORT || 9333);
 const CDP_PORT = Number(process.env.DSH_EDGE_CDP_PORT || 9334);
 const CDP_ORIGIN = `http://127.0.0.1:${CDP_PORT}`;
-const VERSION = '2.0.0';
 const stateToken = crypto.randomBytes(24).toString('hex');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -249,6 +249,7 @@ class Browser {
     this.activeId = null;
     this.sessions = new Map();
     this.owners = new Map();
+    this.recentTargets = [];
     this.downloads = [];
     this.edgeInfo = null;
     this.headless = false;
@@ -278,6 +279,7 @@ class Browser {
     const cdp = new Cdp(version.webSocketDebuggerUrl, { label: 'browser', timeout: 30000 });
     try {
       await cdp.connect();
+      cdp.on('protocolError', (err) => log(`browser protocol error: ${err.message}`));
       this.browserCdp = cdp;
       cdp.on('*', (method, params) => this.#onBrowserEvent(method, params));
       cdp.on('close', () => {
@@ -313,6 +315,18 @@ class Browser {
         if (session.activeId === params.targetId) session.activeId = null;
       }
       this.owners.delete(params.targetId);
+    } else if (method === 'Target.targetCreated') {
+      const info = params.targetInfo || {};
+      if (info.type === 'page' && info.targetId && info.url && !isInternalTargetUrl(info.url)) {
+        this.recentTargets.push({
+          id: info.targetId,
+          url: info.url,
+          title: info.title || '',
+          openerId: info.openerId || null,
+          at: Date.now(),
+        });
+        if (this.recentTargets.length > 100) this.recentTargets.shift();
+      }
     } else if (method === 'Browser.downloadWillBegin') {
       this.downloads.push({
         guid: params.guid,
@@ -375,6 +389,10 @@ class Browser {
 
   setActive(id, targetId) {
     this.session(id).activeId = targetId;
+  }
+
+  newTargetsSince(timestamp) {
+    return this.recentTargets.filter((target) => target.at >= timestamp);
   }
 
   // Tabs created or first mutated by a session acquire an owner. A different
@@ -459,6 +477,7 @@ class Browser {
     if (!target.webSocketDebuggerUrl) throw new Error(`tab has no debugger URL: ${targetId} (${target.url})`);
 
     const cdp = new Cdp(target.webSocketDebuggerUrl, { label: `tab:${targetId}`, timeout: 30000 });
+    cdp.on('protocolError', (err) => log(`tab protocol error: ${err.message}`));
     const page = new PageSession({ target, cdp, log });
     page.live = this.label === 'live';
     page.defaultScreenshotPath = () =>
@@ -557,9 +576,10 @@ class Browser {
     return targetId;
   }
 
-  async activate(ref, { session = 'default' } = {}) {
+  async activate(ref, { session = 'default', force = false } = {}) {
     const sessionId = String(session || 'default');
     const page = await this.resolve(ref, { session: sessionId });
+    this.assertOwner(page.id, sessionId, force);
     this.setActive(sessionId, page.id);
     this.owners.set(page.id, sessionId);
     await this.browserCdp.send('Target.activateTarget', { targetId: page.id });
@@ -590,8 +610,9 @@ class Browser {
     return { ok: true, closed: id };
   }
 
-  async detach(ref, { session = 'default' } = {}) {
+  async detach(ref, { session = 'default', force = false } = {}) {
     const page = await this.resolve(ref, { session });
+    this.assertOwner(page.id, session, force);
     page.dispose();
     this.pages.delete(page.id);
     for (const entry of this.sessions.values()) {
@@ -665,8 +686,8 @@ const liveBrowser = new Browser({
   killOthers: true,
 });
 
-async function resolvePage(body) {
-  const opts = { session: body.session };
+async function resolvePage(body, { create = false } = {}) {
+  const opts = { session: body.session, create };
   if (body.live) return liveBrowser.resolve(body.tab, opts);
   return browser.resolve(body.tab, opts);
 }
@@ -679,6 +700,10 @@ async function actWithChange(page, body, fn) {
     page.browser.assertOwner(page.id, session, Boolean(body.force));
     page.browser.setActive(session, page.id);
   }
+  const since = Date.now();
+  const tabsBefore = page.browser
+    ? await page.browser.list({ ensure: false, session }).catch(() => [])
+    : [];
   const before = await page.captureState();
   const result = await fn();
   await page.settle(Number.isFinite(Number(body.settle)) ? Number(body.settle) : 300);
@@ -687,10 +712,19 @@ async function actWithChange(page, body, fn) {
   for (const key of ['url', 'title', 'generation', 'dialog']) {
     if (JSON.stringify(before[key]) !== JSON.stringify(after[key])) changed[key] = after[key];
   }
+  const beforeIds = new Set(tabsBefore.map((tab) => tab.id));
+  const tabsAfter = page.browser
+    ? await page.browser.list({ ensure: false, session }).catch(() => [])
+    : [];
+  const newTabs = tabsAfter.filter((tab) => !beforeIds.has(tab.id));
+  if (!newTabs.length) {
+    newTabs.push(...(page.browser?.newTargetsSince(since) || []));
+  }
+  if (newTabs.length) changed.newTabs = newTabs;
   const out = { ok: true, ...result, changed };
   if (body.includeSnapshot) {
     out.snapshot = await page.snapshot({
-      maxNodes: Number(body.maxNodes) || 4000,
+      maxNodes: body.maxNodes === undefined ? 4000 : Number(body.maxNodes),
       depth: body.depth === undefined ? Infinity : Number(body.depth),
       boxes: Boolean(body.boxes),
     });
@@ -863,11 +897,11 @@ const routes = {
   '/tabs/activate': async (body) => {
     if (body.live) {
       return {
-        ...(await liveBrowser.activate(body.tab, { session: body.session })),
+        ...(await liveBrowser.activate(body.tab, { session: body.session, force: Boolean(body.force) })),
         tabs: await liveBrowser.list({ session: body.session }),
       };
     }
-    const result = await browser.activate(body.tab, { session: body.session });
+    const result = await browser.activate(body.tab, { session: body.session, force: Boolean(body.force) });
     return { ...result, tabs: await browser.list({ session: body.session }) };
   },
 
@@ -882,12 +916,12 @@ const routes = {
 
   '/tabs/detach': async (body) => {
     const target = body.live ? liveBrowser : browser;
-    return await target.detach(body.tab, { session: body.session });
+    return await target.detach(body.tab, { session: body.session, force: Boolean(body.force) });
   },
 
   '/navigate': async (body) => {
     if (!body.url) throw new Error('navigate needs url');
-    const page = await resolvePage(body);
+    const page = await resolvePage(body, { create: true });
     return await actWithChange(page, body, () => page.navigate(body.url, body));
   },
 
@@ -995,7 +1029,7 @@ const routes = {
   '/snapshot': async (body) => {
     const page = await resolvePage(body);
     return await page.snapshot({
-      maxNodes: Number(body.maxNodes) || 4000,
+      maxNodes: body.maxNodes === undefined ? 4000 : Number(body.maxNodes),
       depth: body.depth === undefined ? Infinity : Number(body.depth),
       boxes: Boolean(body.boxes),
       find: body.find,
@@ -1064,6 +1098,10 @@ const routes = {
 
   '/storage': async (body) => {
     const page = await resolvePage(body);
+    const action = body.action || 'get';
+    if (body.live && (action === 'clear' || action === 'remove') && body.force !== true) {
+      throw new Error(`refusing to ${action} storage on the daily profile without force:true`);
+    }
     const value = await page.storage(body);
     return { ok: true, tab: page.id, value };
   },
@@ -1208,7 +1246,7 @@ const server = http.createServer(async (req, res) => {
   try {
     body = req.method === 'POST' ? await readBody(req) : {};
   } catch (err) {
-    sendJson(res, 400, { ok: false, error: { message: err.message } });
+    sendJson(res, httpStatusFor(err), { ok: false, error: { message: err.message, code: err.code } });
     return;
   }
 
@@ -1242,8 +1280,9 @@ const server = http.createServer(async (req, res) => {
     const result = await handler(body);
     sendJson(res, 200, result);
   } catch (err) {
-    log('request failed', url.pathname, err.message);
-    sendJson(res, httpStatusFor(err), {
+    const status = httpStatusFor(err);
+    if (status >= 500) log('request failed', url.pathname, err.message);
+    sendJson(res, status, {
       ok: false,
       error: {
         message: err.message,

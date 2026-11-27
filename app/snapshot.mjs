@@ -73,10 +73,12 @@ export function renderAxTree(nodes, { maxNodes = 4000, maxDepth = Infinity, uidF
       String(parent.name?.value || '').trim() === name;
     const empty = !name && value === undefined && ['generic', 'StaticText'].includes(role);
 
+    let rendered = false;
     if (!node.ignored && role && !SKIP_ROLES.has(role) && !duplicateText && !empty) {
       const uid = node.backendDOMNodeId ? uidFor(node.backendDOMNodeId, node) : null;
       const line = describe(node);
       total += 1;
+      rendered = true;
       if (lines.length < maxNodes) {
         lines.push({
           depth,
@@ -94,7 +96,7 @@ export function renderAxTree(nodes, { maxNodes = 4000, maxDepth = Infinity, uidF
 
     for (const childId of node.childIds || []) {
       const child = byId.get(childId);
-      if (child) walk(child, depth + 1);
+      if (child) walk(child, rendered ? depth + 1 : depth);
     }
   };
 

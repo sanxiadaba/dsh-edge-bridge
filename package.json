@@ -32,7 +32,7 @@
     "windows"
   ],
   "scripts": {
-    "check": "node --check app/bridge.mjs && node --check app/page.mjs && node --check app/cdp.mjs && node --check app/cli.mjs && node --check app/snapshot.mjs && node --check app/mcp.mjs",
+    "check": "node --check app/bridge.mjs && node --check app/page.mjs && node --check app/cdp.mjs && node --check app/cli.mjs && node --check app/snapshot.mjs && node --check app/mcp.mjs && node --check app/version.mjs",
     "test": "node --test --test-concurrency=1 test/integration.test.mjs test/mcp.test.mjs test/session.test.mjs test/net.test.mjs test/storage.test.mjs"
   }
 }

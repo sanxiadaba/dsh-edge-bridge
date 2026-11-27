@@ -155,6 +155,21 @@ test('click, type and shadow DOM interaction', { timeout: 60000 }, () => {
   );
 });
 
+test('selector actions use the same actionability gate as uids', { timeout: 60000 }, () => {
+  openPage(env(), `${base()}/basic`);
+  const disabled = runCli(['click', '#disabled'], env(), { timeout: 30000 });
+  assert.notEqual(disabled.code, 0);
+  assert.match(disabled.stderr, /disabled/i);
+  const hidden = runCli(['type', '#hidden', 'x'], env(), { timeout: 30000 });
+  assert.notEqual(hidden.code, 0);
+  assert.match(hidden.stderr, /not visible/i);
+  const plain = runCli(['type', '#plain', 'x'], env(), { timeout: 30000 });
+  assert.notEqual(plain.code, 0);
+  assert.match(plain.stderr, /not an editable/i);
+  runOk(['click', '#btn'], env());
+  assert.equal(text('#out'), 'clicked');
+});
+
 test('press, hover and scroll drive real input', { timeout: 60000 }, () => {
   openPage(env(), `${base()}/basic`);
   runOk(['click', '#name'], env());
@@ -179,6 +194,16 @@ test('link click and form submission navigate correctly', { timeout: 90000 }, ()
   runOk(['wait', '#title'], env());
   assert.equal(title(), 'Submitted');
   assert.match(text('#query'), /q=abc/);
+});
+
+test('target=_blank popups are reported and adopted', { timeout: 90000 }, () => {
+  openPage(env(), `${base()}/basic`);
+  const clicked = runOk(['click', '#popup'], env()).json;
+  const newTabs = clicked.changed?.newTabs || [];
+  assert.ok(newTabs.length >= 1, `popup is reported: ${JSON.stringify(clicked.changed)}`);
+  const popup = newTabs[0];
+  assert.ok(runOk(['tabs'], env()).json.tabs.some((t) => t.id === popup.id), 'popup is listed as a tab');
+  runOk(['close', popup.id], env());
 });
 
 test('same-document history entries navigate without timing out', { timeout: 60000 }, () => {
@@ -275,6 +300,7 @@ test('wait supports selectors and frame predicates', { timeout: 60000 }, () => {
   openPage(env(), `${base()}/slow`);
   runOk(['wait', '#slow'], env());
   runOk(['wait', '--fn', "document.body.dataset.ready === '1'"], env());
+  runOk(['wait', '--fn', 'Promise.resolve(true)'], env());
   assert.equal(text('#slow'), 'done');
 });
 
@@ -322,7 +348,8 @@ test('window bounds and maximize/restore', { timeout: 60000 }, (t) => {
 
 test('default dialog policy dismisses alerts and confirms', { timeout: 60000 }, () => {
   openPage(env(), `${base()}/dialog`);
-  runOk(['click', '#alert'], env());
+  const alert = runOk(['click', '#alert'], env()).json;
+  assert.equal(alert.changed?.dialog?.type, 'alert');
   runOk(['wait', '--fn', 'window.__alerted === 1'], env());
   const dialog = runOk(['dialog'], env()).json;
   assert.equal(dialog.dialog, null);
@@ -421,6 +448,9 @@ test('bad selectors and waits fail deterministically', { timeout: 60000 }, () =>
   const badCount = runCli(['click', '#btn', '--count', '0'], env(), { timeout: 30000 });
   assert.notEqual(badCount.code, 0);
   assert.match(badCount.stderr, /count/);
+  const badWidth = runCli(['window', '--width', 'abc'], env(), { timeout: 30000 });
+  assert.notEqual(badWidth.code, 0);
+  assert.match(badWidth.stderr, /non-negative number/);
   const wait = runCli(['wait', '#never', '--timeout', '600'], env(), { timeout: 30000 });
   assert.notEqual(wait.code, 0);
   assert.match(wait.stderr, /timed out/);
@@ -489,6 +519,10 @@ test('snapshot exposes uid refs and actions resolve through them', { timeout: 90
   const capped = runOk(['snapshot', '--tab', tab, '--max-nodes', '2'], env()).json;
   assert.equal(capped.nodes, 2);
   assert.equal(capped.truncated, true);
+  const zero = runOk(['snapshot', '--tab', tab, '--max-nodes', '0'], env()).json;
+  assert.equal(zero.nodes, 0);
+  const found = runOk(['snapshot', '--tab', tab, '--find', 'Click me'], env()).json;
+  assert.equal(found.truncated, false);
   runOk(['click', '--tab', tab, '--uid', uid], env());
   assert.equal(text('#out', tab), 'clicked');
 
