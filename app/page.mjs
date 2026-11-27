@@ -3,6 +3,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+import { ACTIONABLE_ROLES, RefRegistry, formatSnapshotText, renderAxTree, staleRefError } from './snapshot.mjs';
+
 const MAX_CONSOLE = 3000;
 const MAX_NETWORK = 3000;
 // A page must not be able to make the daemon hold arbitrary strings: one
@@ -74,6 +76,64 @@ function truncateText(value, max) {
   if (code >= 0xd800 && code <= 0xdbff) end -= 1;
   return { text: text.slice(0, end), total: text.length, returned: end, truncated: true };
 }
+
+function actionError(code, message) {
+  const err = new Error(message);
+  err.code = code;
+  return err;
+}
+
+// Runs in the page against the element resolved from a snapshot uid. Returns
+// everything the actionability gate needs: visibility, event reception,
+// enabled/editable state and a two-frame stability sample.
+const ACTIONABILITY_FN = `async function () {
+  const el = this;
+  const tag = (el.tagName || '').toLowerCase();
+  const rect = () => {
+    const r = el.getBoundingClientRect();
+    return { x: r.x, y: r.y, w: r.width, h: r.height };
+  };
+  try {
+    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+  } catch {
+    el.scrollIntoView({ block: 'center', inline: 'center' });
+  }
+  await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  const r = rect();
+  const style = getComputedStyle(el);
+  const visible =
+    r.w > 0 && r.h > 0 && style.visibility !== 'hidden' && style.display !== 'none' && Number(style.opacity) !== 0;
+  const x = r.x + r.w / 2;
+  const y = r.y + r.h / 2;
+  const root = el.getRootNode ? el.getRootNode() : document;
+  const top = root && root.elementFromPoint ? root.elementFromPoint(x, y) : document.elementFromPoint(x, y);
+  const hit = Boolean(top) && (top === el || el.contains(top) || top.contains(el));
+  const disabled = Boolean(el.disabled) || el.getAttribute('aria-disabled') === 'true' || Boolean(el.closest('[inert]'));
+  const editable = tag === 'input' || tag === 'textarea' || tag === 'select' || el.isContentEditable === true;
+  const r1 = rect();
+  await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  const r2 = rect();
+  const stable =
+    Math.abs(r1.x - r2.x) < 0.5 &&
+    Math.abs(r1.y - r2.y) < 0.5 &&
+    Math.abs(r1.w - r2.w) < 0.5 &&
+    Math.abs(r1.h - r2.h) < 0.5;
+  return {
+    tag,
+    id: el.id || '',
+    cls: typeof el.className === 'string' ? el.className.slice(0, 120) : '',
+    text: String(el.innerText || el.value || el.getAttribute('aria-label') || '').slice(0, 160),
+    x,
+    y,
+    w: r.w,
+    h: r.h,
+    visible,
+    hit,
+    disabled,
+    editable,
+    stable,
+  };
+}`;
 
 const SPECIAL_KEYS = {
   Enter: { key: 'Enter', code: 'Enter', vk: 13, text: '\r' },
@@ -216,6 +276,7 @@ export class PageSession {
     this.deviceMetrics = null;
     this.userAgentOverride = null;
     this.frameContexts = new Map();
+    this.refs = new RefRegistry();
     this.connected = true;
     this.enabled = false;
 
@@ -327,7 +388,13 @@ export class PageSession {
         if (!frame.parentId) {
           this.url = frame.url || this.url;
           if (frame.name) this.title = frame.name;
+          // A new top-level document invalidates every element ref.
+          this.refs.beginDocument();
         }
+        break;
+      }
+      case 'Page.navigatedWithinDocument': {
+        this.url = params.url || this.url;
         break;
       }
       case 'Runtime.executionContextDestroyed': {
@@ -507,6 +574,35 @@ export class PageSession {
     );
   }
 
+  async captureState() {
+    let live = null;
+    try {
+      live = await this.evaluate('({ url: location.href, title: document.title, ready: document.readyState })', {
+        awaitPromise: false,
+        timeout: 3000,
+      });
+    } catch {
+      /* a dialog or a navigation can make the page temporarily unreadable */
+    }
+    if (live) {
+      this.url = live.url || this.url;
+      this.title = live.title || this.title;
+    }
+    return {
+      url: this.url,
+      title: this.title,
+      ready: live?.ready || null,
+      generation: this.refs.generation,
+      dialog: this.pendingDialog
+        ? { type: this.pendingDialog.type, message: String(this.pendingDialog.message || '').slice(0, 200) }
+        : null,
+    };
+  }
+
+  async settle(ms = 300) {
+    await sleep(ms);
+  }
+
   async waitForDocumentChange(before, timeout = 30000) {
     if (!before) return this.waitForLoad(timeout);
     const deadline = Date.now() + timeout;
@@ -618,13 +714,26 @@ export class PageSession {
     })()`);
   }
 
-  async click({ selector, x, y, button = 'left', count = 1, modifiers = 0, force = false } = {}) {
+  async click({ selector, uid, x, y, button = 'left', count = 1, modifiers = 0, force = false } = {}) {
     this.assertNoDialog();
     let info = null;
-    if (selector) {
+    let objectId = null;
+    if (uid) {
+      const resolved = await this.resolveUid(uid);
+      objectId = resolved.objectId;
+      info = await this.elementInfoByUid(uid);
+      this.assertActionable(info, { force });
+      if (force) {
+        await this.#callOn(objectId, 'function () { this.click(); return true; }');
+        return { ok: true, forced: true, tab: this.id, uid, element: info };
+      }
+      x = info.x;
+      y = info.y;
+    } else if (selector) {
       info = await this.elementInfo(selector);
       if (!info) throw new Error(`element not found: ${selector}`);
       if (!info.visible) throw new Error(`element is not visible: ${selector}`);
+      if (info.covered && !force) throw actionError('OBSCURED', `element is covered by another element: ${selector}`);
       if (force) {
         await this.evaluate(`(() => { const el = ${selectorExpression(selector)}; el.click(); return true; })()`);
         return { ok: true, forced: true, tab: this.id, element: info };
@@ -632,7 +741,7 @@ export class PageSession {
       x = info.x;
       y = info.y;
     }
-    if (typeof x !== 'number' || typeof y !== 'number') throw new Error('click needs a selector or x/y coordinates');
+    if (typeof x !== 'number' || typeof y !== 'number') throw new Error('click needs a selector, uid or x/y coordinates');
     if (!Number.isInteger(count) || count < 1) throw new Error('click count must be an integer >= 1');
     try {
       await this.cdp.send(
@@ -658,26 +767,47 @@ export class PageSession {
       }
       throw err;
     }
-    return { ok: true, tab: this.id, x, y, button, element: info };
+    return {
+      ok: true,
+      tab: this.id,
+      x,
+      y,
+      button,
+      ...(uid ? { uid } : {}),
+      element: info,
+      ...(info?.stable !== undefined
+        ? { actionability: { visible: info.visible, stable: info.stable, hit: info.hit, disabled: info.disabled } }
+        : {}),
+    };
   }
 
-  async hover({ selector, x, y, modifiers = 0 } = {}) {
+  async hover({ selector, uid, x, y, modifiers = 0 } = {}) {
     this.assertNoDialog();
     let info = null;
-    if (selector) {
+    if (uid) {
+      info = await this.elementInfoByUid(uid);
+      this.assertActionable(info);
+      x = info.x;
+      y = info.y;
+    } else if (selector) {
       info = await this.elementInfo(selector);
       if (!info) throw new Error(`element not found: ${selector}`);
       x = info.x;
       y = info.y;
     }
-    if (typeof x !== 'number' || typeof y !== 'number') throw new Error('hover needs a selector or x/y coordinates');
+    if (typeof x !== 'number' || typeof y !== 'number') throw new Error('hover needs a selector, uid or x/y coordinates');
     await this.cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', modifiers });
-    return { ok: true, tab: this.id, x, y, element: info };
+    return { ok: true, tab: this.id, x, y, ...(uid ? { uid } : {}), element: info };
   }
 
-  async type({ selector, text = '', clear = false, submit = false, delay = 0 } = {}) {
+  async type({ selector, uid, text = '', clear = false, submit = false, delay = 0 } = {}) {
     this.assertNoDialog();
-    if (selector) {
+    if (uid) {
+      const resolved = await this.resolveUid(uid);
+      const info = await this.elementInfoByUid(uid);
+      this.assertActionable(info, { editable: true });
+      await this.cdp.send('DOM.focus', { backendNodeId: resolved.ref.backendNodeId });
+    } else if (selector) {
       const focused = await this.evaluate(`(() => {
         const el = ${selectorExpression(selector)};
         if (!el) return false;
@@ -742,9 +872,14 @@ export class PageSession {
     await sleep(20);
   }
 
-  async scroll({ x, y, deltaX = 0, deltaY = 0, selector } = {}) {
+  async scroll({ x, y, deltaX = 0, deltaY = 0, selector, uid } = {}) {
     this.assertNoDialog();
-    if (selector) {
+    if (uid) {
+      const info = await this.elementInfoByUid(uid);
+      this.assertActionable(info);
+      x = info.x;
+      y = info.y;
+    } else if (selector) {
       const info = await this.elementInfo(selector);
       if (!info) throw new Error(`element not found: ${selector}`);
       x = info.x;
@@ -970,50 +1105,117 @@ export class PageSession {
     };
   }
 
-  async snapshot({ maxNodes = 4000 } = {}) {
+  async snapshot({ maxNodes = 4000, depth = Infinity, boxes = false, find, frame } = {}) {
     this.assertNoDialog();
-    const res = await this.cdp.send('Accessibility.getFullAXTree', {}, { timeout: 60000 });
-    const nodes = res.nodes || [];
-    const byId = new Map(nodes.map((n) => [n.nodeId, n]));
-    const seen = new Set();
-    const lines = [];
-    let total = 0;
-    const containerRoles = new Set(['button', 'link', 'heading', 'textbox', 'listitem', 'cell', 'tab', 'option']);
-    for (const n of nodes) {
-      if (n.ignored) continue;
-      const role = n.role?.value;
-      if (!role || role === 'none' || role === 'InlineTextBox') continue;
-      const name = (n.name?.value || '').trim();
-      const value = n.value?.value;
-      const parent = n.parentId ? byId.get(n.parentId) : null;
-      if (
-        role === 'StaticText' &&
-        parent &&
-        containerRoles.has(parent.role?.value) &&
-        (parent.name?.value || '').trim() === name
-      ) {
-        continue;
-      }
-      if (!name && value === undefined && ['generic', 'StaticText'].includes(role)) continue;
-      const line = `${role}${name ? ` "${name.slice(0, 120)}"` : ''}${
-        value !== undefined && value !== '' ? ` value="${String(value).slice(0, 100)}"` : ''
-      }`;
-      if (seen.has(line)) continue;
-      seen.add(line);
-      total += 1;
-      if (lines.length < maxNodes) lines.push(line);
+    let frameId;
+    if (frame) frameId = (await this.resolveFrame(frame)).id;
+    const res = await this.cdp.send('Accessibility.getFullAXTree', frameId ? { frameId } : {}, { timeout: 60000 });
+    this.refs.beginSnapshot();
+    const rendered = renderAxTree(res.nodes || [], {
+      maxNodes,
+      maxDepth: depth,
+      uidFor: (backendNodeId, node) => this.refs.uidFor(backendNodeId, node),
+    });
+    let lines = rendered.lines;
+    if (find) {
+      const needle = String(find).toLowerCase();
+      lines = lines.filter((entry) => entry.line.toLowerCase().includes(needle));
     }
+    if (boxes) await this.#addBoxes(lines);
     return {
       ok: true,
       tab: this.id,
       url: this.url,
       title: this.title,
-      text: lines.join('\n'),
+      text: formatSnapshotText(lines),
       nodes: lines.length,
-      totalNodes: total,
+      totalNodes: rendered.total,
       maxNodes,
-      truncated: total > lines.length,
+      truncated: rendered.truncated || (find ? lines.length < rendered.lines.length : false),
+      generation: this.refs.generation,
+      ...(find ? { find } : {}),
     };
+  }
+
+  async #addBoxes(lines) {
+    let budget = 200;
+    for (const entry of lines) {
+      if (!entry.uid || !entry.actionable || entry.backendNodeId == null || budget-- <= 0) continue;
+      try {
+        const { model } = await this.cdp.send(
+          'DOM.getBoxModel',
+          { backendNodeId: entry.backendNodeId },
+          { timeout: 2000 },
+        );
+        const q = model?.content;
+        if (!q || q.length < 8) continue;
+        const xs = [q[0], q[2], q[4], q[6]];
+        const ys = [q[1], q[3], q[5], q[7]];
+        const x = Math.round(Math.min(...xs));
+        const y = Math.round(Math.min(...ys));
+        const w = Math.round(Math.max(...xs) - Math.min(...xs));
+        const h = Math.round(Math.max(...ys) - Math.min(...ys));
+        entry.line += ` [box=${x},${y},${w},${h}]`;
+      } catch {
+        /* not every AX node has a box */
+      }
+    }
+  }
+
+  async resolveUid(uid) {
+    const ref = this.refs.get(uid);
+    if (!ref) {
+      const err = staleRefError(uid, this.refs.generation);
+      err.message += ` [session ${this.id}, refs ${this.refs.byUid.size}]`;
+      throw err;
+    }
+    let object;
+    try {
+      ({ object } = await this.cdp.send('DOM.resolveNode', { backendNodeId: ref.backendNodeId }, { timeout: 5000 }));
+    } catch {
+      throw staleRefError(uid, this.refs.generation);
+    }
+    if (!object?.objectId) throw staleRefError(uid, this.refs.generation);
+    return { ref, objectId: object.objectId };
+  }
+
+  async #callOn(objectId, functionDeclaration, timeout = 10000) {
+    return this.cdp.send(
+      'Runtime.callFunctionOn',
+      {
+        objectId,
+        functionDeclaration,
+        awaitPromise: true,
+        returnByValue: true,
+        userGesture: true,
+      },
+      { timeout },
+    );
+  }
+
+  async elementInfoByUid(uid) {
+    const { ref, objectId } = await this.resolveUid(uid);
+    let res;
+    try {
+      res = await this.#callOn(objectId, ACTIONABILITY_FN);
+    } catch {
+      throw staleRefError(uid, this.refs.generation);
+    }
+    if (res.exceptionDetails || !res.result?.value) {
+      throw staleRefError(uid, this.refs.generation);
+    }
+    return { ...res.result.value, uid, backendNodeId: ref.backendNodeId, role: ref.role };
+  }
+
+  assertActionable(info, { force = false, editable = false } = {}) {
+    if (force) return;
+    if (!info.visible) throw actionError('NOT_VISIBLE', `element ${info.uid || ''} is not visible`);
+    if (!info.stable) throw actionError('NOT_STABLE', `element ${info.uid || ''} is still moving`);
+    if (!info.hit) throw actionError('OBSCURED', `element ${info.uid || ''} is covered by another element`);
+    if (info.disabled) throw actionError('DISABLED', `element ${info.uid || ''} is disabled`);
+    if (editable && !info.editable) {
+      throw actionError('NOT_EDITABLE', `element ${info.uid || ''} is not an editable field`);
+    }
   }
 
   async getCookies(urls) {

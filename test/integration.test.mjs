@@ -420,6 +420,34 @@ test('tab churn and bridge restart soak', { timeout: 120000 }, () => {
   }
 });
 
+test('snapshot exposes uid refs and actions resolve through them', { timeout: 90000 }, () => {
+  openPage(env(), `${base()}/basic`);
+  // Pin the tab: refs belong to one PageSession, not to "whatever is active".
+  const tab = runOk(['tabs'], env()).json.tabs.find((t) => t.url.includes('/basic'))?.id;
+  assert.ok(tab, 'the fixture tab is listed');
+  const snap = runOk(['snapshot', '--tab', tab, '--boxes'], env()).json;
+  assert.equal(typeof snap.generation, 'number');
+  const buttonLine = snap.text.split('\n').find((line) => /button "Click me"/.test(line));
+  assert.ok(buttonLine, `button is in the snapshot:\n${snap.text.slice(0, 800)}`);
+  const uid = /\[uid=(e\d+)\]/.exec(buttonLine)?.[1];
+  assert.ok(uid, `button line has a uid: ${buttonLine}`);
+  assert.match(buttonLine, /\[box=/);
+  runOk(['click', '--tab', tab, '--uid', uid], env());
+  assert.equal(text('#out', tab), 'clicked');
+
+  const inputLine = snap.text.split('\n').find((line) => /textbox "name"/.test(line));
+  const inputUid = /\[uid=(e\d+)\]/.exec(inputLine || '')?.[1];
+  assert.ok(inputUid, `textbox line has a uid: ${inputLine}`);
+  runOk(['type', '--tab', tab, '--uid', inputUid, 'hello'], env());
+  assert.equal(evalJs(env(), "document.querySelector('#name').value", ['--tab', tab]).value, 'hello');
+
+  // Refs are document-scoped: navigating must invalidate them loudly.
+  runOk(['open', `${base()}/page2`, '--tab', tab], env());
+  const stale = runCli(['click', '--tab', tab, '--uid', uid], env(), { timeout: 30000 });
+  assert.notEqual(stale.code, 0);
+  assert.match(stale.stderr, /stale/i);
+});
+
 test('high-intensity navigation loop stays consistent', { timeout: 120000 }, () => {
   for (let i = 0; i < 8; i++) {
     openPage(env(), `${base()}/page2`);

@@ -51,6 +51,8 @@ const BOOL_FLAGS = new Set([
   'normal',
   'live',
   'no-shortcuts',
+  'boxes',
+  'include-snapshot',
 ]);
 
 function parseArgs(argv) {
@@ -764,34 +766,41 @@ async function main() {
       const data = await call('/click', {
         tab: flags.tab,
         selector: pos[0] || flags.selector,
+        uid: flags.uid,
         x: flags.x !== undefined ? Number(flags.x) : undefined,
         y: flags.y !== undefined ? Number(flags.y) : undefined,
         button: flags.button || 'left',
         count: flags.count === undefined ? 1 : Number(flags.count),
         force: Boolean(flags.force),
+        includeSnapshot: Boolean(flags['include-snapshot']),
       }, flags);
       emit(flags, data, (d) => {
         process.stdout.write(`clicked ${d.element ? `${d.element.tag} "${clip(d.element.text, 60)}"` : `${d.x},${d.y}`}\n`);
+        if (d.changed && Object.keys(d.changed).length) process.stdout.write(`changed: ${JSON.stringify(d.changed)}\n`);
         if (d.dialogPending) process.stdout.write('a JavaScript dialog is open; handle it with "dshedge dialog"\n');
-        else if (d.element?.covered) process.stdout.write('warning: element was covered by another element\n');
       });
       return;
     }
 
     case 'type': {
       const selector = flags.selector ?? pos[0];
-      let text = flags.text ?? (flags.selector ? pos.join(' ') : pos.slice(1).join(' '));
+      let text = flags.text ?? (flags.selector || flags.uid ? pos.join(' ') : pos.slice(1).join(' '));
       if (typeof text !== 'string') text = String(text ?? '');
-      if (!selector) throw new Error('type needs a selector, or --selector with --text');
+      if (!selector && !flags.uid) throw new Error('type needs a selector or --uid, or --selector with --text');
       const data = await call('/type', {
         tab: flags.tab,
         selector,
+        uid: flags.uid,
         text,
         clear: Boolean(flags.clear),
         submit: Boolean(flags.submit),
         delay: flags.delay ? Number(flags.delay) : 0,
+        includeSnapshot: Boolean(flags['include-snapshot']),
       }, flags);
-      emit(flags, data, (d) => process.stdout.write(`typed ${d.length} characters\n`));
+      emit(flags, data, (d) => {
+        process.stdout.write(`typed ${d.length} characters\n`);
+        if (d.changed && Object.keys(d.changed).length) process.stdout.write(`changed: ${JSON.stringify(d.changed)}\n`);
+      });
       return;
     }
 
@@ -805,8 +814,14 @@ async function main() {
     }
 
     case 'hover': {
-      if (!pos[0] && !flags.selector) throw new Error('hover needs a selector');
-      const data = await call('/hover', { tab: flags.tab, selector: pos[0] || flags.selector }, flags);
+      if (!pos[0] && !flags.selector && !flags.uid) throw new Error('hover needs a selector, uid or --x/--y');
+      const data = await call('/hover', {
+        tab: flags.tab,
+        selector: pos[0] || flags.selector,
+        uid: flags.uid,
+        x: flags.x !== undefined ? Number(flags.x) : undefined,
+        y: flags.y !== undefined ? Number(flags.y) : undefined,
+      }, flags);
       emit(flags, data, () => process.stdout.write('hovered\n'));
       return;
     }
@@ -815,6 +830,7 @@ async function main() {
       const data = await call('/scroll', {
         tab: flags.tab,
         selector: flags.selector,
+        uid: flags.uid,
         x: flags.x !== undefined ? Number(flags.x) : undefined,
         y: flags.y !== undefined ? Number(flags.y) : undefined,
         deltaX: Number(flags.dx || 0),
@@ -868,6 +884,10 @@ async function main() {
       const data = await call('/snapshot', {
         tab: flags.tab,
         maxNodes: flags['max-nodes'] !== undefined ? Number(flags['max-nodes']) : undefined,
+        depth: flags.depth !== undefined ? Number(flags.depth) : undefined,
+        boxes: Boolean(flags.boxes),
+        find: flags.find,
+        frame: flags.frame,
       }, flags);
       emit(flags, data, (d) => {
         process.stdout.write(`${d.title || ''} — ${d.url}\n${d.text}\n`);

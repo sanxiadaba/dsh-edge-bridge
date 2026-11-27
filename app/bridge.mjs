@@ -368,10 +368,9 @@ class Browser {
     } catch (err) {
       if (!ensure) throw new Error(`cannot list Edge targets: ${err.message}`);
       // A failed listing can be a transient hiccup on a busy machine. Only
-      // treat it as browser death when the version endpoint is also gone;
-      // resetting a live browser would orphan every attached page.
-      const version = await cdpVersion(this.cdpPort).catch(() => null);
-      if (version) {
+      // reset when the browser socket is also dead; resetting a live browser
+      // would orphan every attached page and every element ref with it.
+      if (await this.#browserAlive()) {
         await sleep(300);
         return await fetchJson(`${this.cdpOrigin}/json/list`, 5000).catch((err2) => {
           throw new Error(`cannot list Edge targets: ${err2.message}`);
@@ -385,6 +384,16 @@ class Browser {
       } catch (err2) {
         throw new Error(`cannot list Edge targets: ${err2.message}`);
       }
+    }
+  }
+
+  async #browserAlive() {
+    if (!this.browserCdp?.connected) return false;
+    try {
+      await this.browserCdp.send('Browser.getVersion', {}, { timeout: 1500 });
+      return true;
+    } catch {
+      return false;
     }
   }
 
@@ -933,6 +942,28 @@ async function resolvePage(body) {
   return browser.resolve(body.tab);
 }
 
+// Every acting command reports what changed since the previous state. That
+// turns "ok" into something an agent can verify without another round trip.
+async function actWithChange(page, body, fn) {
+  const before = await page.captureState();
+  const result = await fn();
+  await page.settle(Number.isFinite(Number(body.settle)) ? Number(body.settle) : 300);
+  const after = await page.captureState();
+  const changed = {};
+  for (const key of ['url', 'title', 'generation', 'dialog']) {
+    if (JSON.stringify(before[key]) !== JSON.stringify(after[key])) changed[key] = after[key];
+  }
+  const out = { ok: true, ...result, changed };
+  if (body.includeSnapshot) {
+    out.snapshot = await page.snapshot({
+      maxNodes: Number(body.maxNodes) || 4000,
+      depth: body.depth === undefined ? Infinity : Number(body.depth),
+      boxes: Boolean(body.boxes),
+    });
+  }
+  return out;
+}
+
 function readBody(req) {
   return new Promise((resolve, reject) => {
     req.setEncoding('utf8');
@@ -1092,7 +1123,7 @@ const routes = {
   '/navigate': async (body) => {
     if (!body.url) throw new Error('navigate needs url');
     const page = await resolvePage(body);
-    return { ok: true, ...(await page.navigate(body.url, body)) };
+    return await actWithChange(page, body, () => page.navigate(body.url, body));
   },
 
   '/history': async (body) => {
@@ -1102,24 +1133,23 @@ const routes = {
 
   '/back': async (body) => {
     const page = await resolvePage(body);
-    const result = await page.back({ wait: body.wait !== false, timeout: Number(body.timeout || 30000) });
-    return { ok: true, ...result };
+    return await actWithChange(page, body, () => page.back({ wait: body.wait !== false, timeout: Number(body.timeout || 30000) }));
   },
 
   '/forward': async (body) => {
     const page = await resolvePage(body);
-    const result = await page.forward({ wait: body.wait !== false, timeout: Number(body.timeout || 30000) });
-    return { ok: true, ...result };
+    return await actWithChange(page, body, () => page.forward({ wait: body.wait !== false, timeout: Number(body.timeout || 30000) }));
   },
 
   '/reload': async (body) => {
     const page = await resolvePage(body);
-    const result = await page.reload({
-      ignoreCache: body.ignoreCache === true,
-      wait: body.wait !== false,
-      timeout: Number(body.timeout || 30000),
-    });
-    return { ok: true, ...result };
+    return await actWithChange(page, body, () =>
+      page.reload({
+        ignoreCache: body.ignoreCache === true,
+        wait: body.wait !== false,
+        timeout: Number(body.timeout || 30000),
+      }),
+    );
   },
 
   '/window': async (body) => {
@@ -1158,7 +1188,7 @@ const routes = {
 
   '/click': async (body) => {
     const page = await resolvePage(body);
-    return await page.click(body);
+    return await actWithChange(page, body, () => page.click(body));
   },
 
   '/hover': async (body) => {
@@ -1168,12 +1198,12 @@ const routes = {
 
   '/type': async (body) => {
     const page = await resolvePage(body);
-    return await page.type(body);
+    return await actWithChange(page, body, () => page.type(body));
   },
 
   '/press': async (body) => {
     const page = await resolvePage(body);
-    return await page.press(body.keys ?? body.key);
+    return await actWithChange(page, body, () => page.press(body.keys ?? body.key));
   },
 
   '/scroll': async (body) => {
@@ -1198,7 +1228,13 @@ const routes = {
 
   '/snapshot': async (body) => {
     const page = await resolvePage(body);
-    return await page.snapshot(body);
+    return await page.snapshot({
+      maxNodes: Number(body.maxNodes) || 4000,
+      depth: body.depth === undefined ? Infinity : Number(body.depth),
+      boxes: Boolean(body.boxes),
+      find: body.find,
+      frame: body.frame,
+    });
   },
 
   '/console': async (body) => {
