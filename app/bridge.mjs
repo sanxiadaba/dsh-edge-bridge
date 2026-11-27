@@ -706,6 +706,9 @@ async function actWithChange(page, body, fn) {
   }
   const since = Date.now();
   const settleMs = Number.isFinite(Number(body.settle)) ? Math.max(0, Number(body.settle)) : 300;
+  const snapMax = body.includeSnapshot ? parseCount(body.maxNodes, 4000, 'maxNodes') : null;
+  const snapDepth =
+    body.includeSnapshot && body.depth !== undefined ? parseCount(body.depth, Infinity, 'depth') : Infinity;
   const tabsBefore = page.browser
     ? await page.browser.list({ ensure: false, session }).catch(() => [])
     : [];
@@ -729,8 +732,8 @@ async function actWithChange(page, body, fn) {
   const out = { ok: true, ...result, changed, settled: settleMs };
   if (body.includeSnapshot) {
     out.snapshot = await page.snapshot({
-      maxNodes: parseCount(body.maxNodes, 4000, 'maxNodes'),
-      depth: body.depth === undefined ? Infinity : parseCount(body.depth, Infinity, 'depth'),
+      maxNodes: snapMax,
+      depth: snapDepth,
       boxes: Boolean(body.boxes),
     });
   }
@@ -739,6 +742,9 @@ async function actWithChange(page, body, fn) {
 
 function parseCount(value, fallback, name) {
   if (value === undefined) return fallback;
+  if (typeof value === 'boolean' || value === null || value === '') {
+    throw new Error(`${name} must be a non-negative integer`);
+  }
   const n = Number(value);
   if (!Number.isInteger(n) || n < 0) throw new Error(`${name} must be a non-negative integer`);
   return n;

@@ -130,9 +130,23 @@ const ACTIONABILITY_FN = `async function () {
   const inputType = tag === 'input' ? String(el.type || 'text').toLowerCase() : '';
   const textInput =
     (tag === 'input' &&
-      !['checkbox', 'radio', 'file', 'button', 'submit', 'reset', 'range', 'color', 'hidden', 'image'].includes(
-        inputType,
-      ) &&
+      ![
+        'checkbox',
+        'radio',
+        'file',
+        'button',
+        'submit',
+        'reset',
+        'range',
+        'color',
+        'hidden',
+        'image',
+        'date',
+        'time',
+        'month',
+        'week',
+        'datetime-local',
+      ].includes(inputType) &&
       !el.readOnly) ||
     (tag === 'textarea' && !el.readOnly);
   const editable = !disabled && (textInput || el.isContentEditable === true);
@@ -1057,7 +1071,8 @@ export class PageSession {
   async waitFor({ selector, uid, fn, timeout = 15000, interval = 150, frame } = {}) {
     const deadline = Date.now() + timeout;
     if (uid) {
-      if (!this.refs.get(uid)) throw staleRefError(uid, this.refs.generation);
+      const { objectId } = await this.resolveUid(uid);
+      await this.releaseObject(objectId);
       return { ok: true, tab: this.id, uid, elapsed: 0 };
     }
     let lastError = null;
@@ -1283,10 +1298,13 @@ export class PageSession {
     }
     if (boxes) await this.#addBoxes(lines);
     // A ref that is not in the returned snapshot must not remain resolvable:
-    // max-nodes/find are contracts about which refs are current.
-    const visible = new Set(lines.map((entry) => entry.uid).filter(Boolean));
-    for (const uid of [...this.refs.byUid.keys()]) {
-      if (!visible.has(uid)) this.refs.byUid.delete(uid);
+    // max-nodes/find are contracts about which refs are current. A frame
+    // snapshot is a zoom-in, not a replacement of the top-frame refs.
+    if (!frame) {
+      const visible = new Set(lines.map((entry) => entry.uid).filter(Boolean));
+      for (const uid of [...this.refs.byUid.keys()]) {
+        if (!visible.has(uid)) this.refs.byUid.delete(uid);
+      }
     }
     return {
       ok: true,
@@ -1553,7 +1571,7 @@ export class PageSession {
     if (!this.pendingDialog) return { ok: true, tab: this.id, dialog: null };
     const dialog = this.pendingDialog;
     // A bare `dialog` is a read: it must not dismiss the dialog it reports.
-    if (accept === undefined && dismiss === undefined && promptText === undefined) {
+    if (accept === undefined && dismiss === undefined) {
       return { ok: true, tab: this.id, dialog };
     }
     await this.cdp.send('Page.handleJavaScriptDialog', {

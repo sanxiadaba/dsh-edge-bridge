@@ -112,6 +112,9 @@ function clampTimeout(value, fallback) {
 }
 
 function intFlag(value, name, { min = 0 } = {}) {
+  if (typeof value === 'boolean' || value === null || value === '') {
+    throw new Error(`${name} must be an integer >= ${min}`);
+  }
   const n = Number(value);
   if (!Number.isInteger(n) || n < min) throw new Error(`${name} must be an integer >= ${min}`);
   return n;
@@ -168,8 +171,8 @@ async function ensureBridge() {
           pidAlive = false;
         }
       }
-      if (!pidAlive && (await portInUse(fresh?.port || DEFAULT_PORT))) {
-        throw new Error(`bridge port ${fresh?.port || DEFAULT_PORT} is already in use by another process`);
+      if (!pidAlive && (await portInUse(DEFAULT_PORT))) {
+        throw new Error(`bridge port ${DEFAULT_PORT} is already in use by another process`);
       }
     }
   }
@@ -760,6 +763,7 @@ async function main() {
         clear: Boolean(flags.clear),
         submit: Boolean(flags.submit),
         delay: flags.delay ? Number(flags.delay) : 0,
+        force: Boolean(flags.force),
         includeSnapshot: Boolean(flags['include-snapshot']),
       }, flags);
       emit(flags, data, (d) => {
@@ -786,6 +790,7 @@ async function main() {
         tab: flags.tab,
         selector: pos[0] || flags.selector,
         uid: flags.uid,
+        force: Boolean(flags.force),
         x: flags.x !== undefined ? Number(flags.x) : undefined,
         y: flags.y !== undefined ? Number(flags.y) : undefined,
       }, flags);
@@ -798,6 +803,7 @@ async function main() {
         tab: flags.tab,
         selector: flags.selector,
         uid: flags.uid,
+        force: Boolean(flags.force),
         x: flags.x !== undefined ? Number(flags.x) : undefined,
         y: flags.y !== undefined ? Number(flags.y) : undefined,
         deltaX: Number(flags.dx || 0),
@@ -1098,7 +1104,7 @@ async function main() {
         tab: flags.tab === 'browser' ? 'browser' : flags.tab,
         method: pos[0],
         params,
-        sessionId: flags['cdp-session'] ?? flags.session,
+        sessionId: flags['cdp-session'],
         timeout: Number(flags.timeout || 120000),
       }, flags);
       emit(flags, data, (d) => process.stdout.write(JSON.stringify(d.result, null, 2) + '\n'));
