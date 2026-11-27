@@ -95,7 +95,7 @@ session that creates or first acts on a tab owns it; another session gets
 If the client speaks MCP, use `dshedge-mcp` instead of the CLI. Tools:
 `browser_snapshot`, `browser_click`, `browser_type`, `browser_navigate`,
 `browser_tabs`, `browser_screenshot`, `browser_evaluate`, `browser_wait`,
-`browser_console`, `browser_network`, `browser_network_body`, `browser_cdp`.
+`browser_console`, `browser_network`, `browser_network_body`, `browser_dialog`, `browser_cdp`.
 Start with `browser_snapshot`; pass the returned uids to click/type.
 
 ## Commands

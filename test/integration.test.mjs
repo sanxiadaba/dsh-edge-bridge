@@ -102,11 +102,14 @@ test('tabs/new returns a loaded page before the next eval', { timeout: 60000 }, 
 
 test('tabs list/activate/close work', { timeout: 60000 }, () => {
   const created = runOk(['new', `${base()}/page2`], env()).json;
+  const other = runOk(['new', `${base()}/basic`], env()).json;
   const listed = runOk(['tabs'], env()).json.tabs;
   assert.ok(listed.some((t) => t.id === created.tab));
+  // `new other` made it active; activating `created` must visibly change that.
   runOk(['activate', created.tab], env());
   const active = runOk(['tabs'], env()).json.tabs.find((t) => t.id === created.tab);
   assert.equal(active.active, true);
+  assert.equal(runOk(['tabs'], env()).json.tabs.find((t) => t.id === other.tab)?.active, false);
   if (!headless) {
     // The bridge's own flag is not evidence: ask the page whether it is visible.
     const visibility = evalJs(env(), 'document.visibilityState', ['--tab', created.tab]).value;
@@ -115,6 +118,7 @@ test('tabs list/activate/close work', { timeout: 60000 }, () => {
   // The id printed by `tabs` is an 8-char prefix; every command must accept it.
   runOk(['close', created.tab.slice(0, 8)], env());
   assert.ok(!runOk(['tabs'], env()).json.tabs.some((t) => t.id === created.tab));
+  runOk(['close', other.tab], env());
 });
 
 test('navigation, history, back, forward and reload', { timeout: 90000 }, () => {
@@ -166,6 +170,13 @@ test('selector actions use the same actionability gate as uids', { timeout: 6000
   const plain = runCli(['type', '#plain', 'x'], env(), { timeout: 30000 });
   assert.notEqual(plain.code, 0);
   assert.match(plain.stderr, /not an editable/i);
+  for (const selector of ['#readonly', '#check', '#sel']) {
+    const bad = runCli(['type', selector, 'x'], env(), { timeout: 30000 });
+    assert.notEqual(bad.code, 0, `${selector} is not editable`);
+    assert.match(bad.stderr, /not an editable/i);
+  }
+  runOk(['type', '#edit', 'contenteditable text'], env());
+  assert.equal(evalJs(env(), "document.querySelector('#edit').innerText").value, 'contenteditable text');
   runOk(['click', '#btn'], env());
   assert.equal(text('#out'), 'clicked');
 });
@@ -350,7 +361,10 @@ test('default dialog policy dismisses alerts and confirms', { timeout: 60000 }, 
   openPage(env(), `${base()}/dialog`);
   const alert = runOk(['click', '#alert'], env()).json;
   assert.equal(alert.changed?.dialog?.type, 'alert');
-  runOk(['wait', '--fn', 'window.__alerted === 1'], env());
+  const second = runOk(['click', '#alert'], env()).json;
+  assert.equal(second.changed?.dialog?.type, 'alert');
+  assert.notEqual(second.changed.dialog.seq, alert.changed.dialog.seq);
+  runOk(['wait', '--fn', 'window.__alerted === 2'], env());
   const dialog = runOk(['dialog'], env()).json;
   assert.equal(dialog.dialog, null);
   runOk(['click', '#confirm'], env());
@@ -373,7 +387,7 @@ test('file upload sets the input files', { timeout: 60000 }, () => {
   const file = path.join(harness.temp, 'upload-fixture.txt');
   fs.writeFileSync(file, 'upload-content');
   openPage(env(), `${base()}/upload`);
-  runOk(['upload', '#file', file], env());
+  runOk(['upload', 'text=Upload file', file], env());
   assert.equal(evalJs(env(), "document.querySelector('#file').files[0].name").value, 'upload-fixture.txt');
 });
 
@@ -451,6 +465,9 @@ test('bad selectors and waits fail deterministically', { timeout: 60000 }, () =>
   const badWidth = runCli(['window', '--width', 'abc'], env(), { timeout: 30000 });
   assert.notEqual(badWidth.code, 0);
   assert.match(badWidth.stderr, /non-negative number/);
+  const badNodes = runCli(['snapshot', '--max-nodes', 'abc'], env(), { timeout: 30000 });
+  assert.notEqual(badNodes.code, 0);
+  assert.match(badNodes.stderr, /--max-nodes must be an integer/);
   const wait = runCli(['wait', '#never', '--timeout', '600'], env(), { timeout: 30000 });
   assert.notEqual(wait.code, 0);
   assert.match(wait.stderr, /timed out/);
@@ -461,6 +478,8 @@ test('Edge crash is recovered by start', { timeout: 90000 }, () => {
   const started = runOk(['start'], env(), { timeout: 120000 }).json;
   assert.match(started.browser, /Edg\//);
   assert.ok(runOk(['tabs'], env()).json.tabs.length > 0);
+  const pids = edgeDebugPortPids(Number(env().DSH_EDGE_CDP_PORT));
+  assert.equal(pids.length, 1, `one Edge browser after recovery, got ${pids.join(',')}`);
 });
 
 test('concurrent cold starts do not duplicate the browser session', { timeout: 120000 }, async () => {
@@ -516,13 +535,6 @@ test('snapshot exposes uid refs and actions resolve through them', { timeout: 90
   const uid = /\[uid=(e\d+)\]/.exec(buttonLine)?.[1];
   assert.ok(uid, `button line has a uid: ${buttonLine}`);
   assert.match(buttonLine, /\[box=/);
-  const capped = runOk(['snapshot', '--tab', tab, '--max-nodes', '2'], env()).json;
-  assert.equal(capped.nodes, 2);
-  assert.equal(capped.truncated, true);
-  const zero = runOk(['snapshot', '--tab', tab, '--max-nodes', '0'], env()).json;
-  assert.equal(zero.nodes, 0);
-  const found = runOk(['snapshot', '--tab', tab, '--find', 'Click me'], env()).json;
-  assert.equal(found.truncated, false);
   runOk(['click', '--tab', tab, '--uid', uid], env());
   assert.equal(text('#out', tab), 'clicked');
 
@@ -532,9 +544,27 @@ test('snapshot exposes uid refs and actions resolve through them', { timeout: 90
   runOk(['type', '--tab', tab, '--uid', inputUid, 'hello'], env());
   assert.equal(evalJs(env(), "document.querySelector('#name').value", ['--tab', tab]).value, 'hello');
 
+  // Each snapshot narrows the current ref set; take these after using the
+  // refs from the first snapshot.
+  const capped = runOk(['snapshot', '--tab', tab, '--max-nodes', '2'], env()).json;
+  assert.equal(capped.nodes, 2);
+  assert.equal(capped.truncated, true);
+  const zero = runOk(['snapshot', '--tab', tab, '--max-nodes', '0'], env()).json;
+  assert.equal(zero.nodes, 0);
+  const found = runOk(['snapshot', '--tab', tab, '--find', 'Click me'], env()).json;
+  assert.equal(found.truncated, false);
+  const pruned = runCli(['click', '--tab', tab, '--uid', inputUid], env(), { timeout: 30000 });
+  assert.notEqual(pruned.code, 0);
+  assert.match(pruned.stderr, /stale/i);
+
   // Refs are document-scoped: navigating must invalidate them loudly.
   runOk(['open', `${base()}/page2`, '--tab', tab], env());
-  const stale = runCli(['click', '--tab', tab, '--uid', uid], env(), { timeout: 30000 });
+  const navSnap = runOk(['snapshot', '--tab', tab], env()).json;
+  const navButton = navSnap.text.split('\n').find((line) => /link "Back"/.test(line));
+  const navUid = /\[uid=(e\d+)\]/.exec(navButton || '')?.[1];
+  assert.ok(navUid);
+  runOk(['open', `${base()}/basic`, '--tab', tab], env());
+  const stale = runCli(['click', '--tab', tab, '--uid', navUid], env(), { timeout: 30000 });
   assert.notEqual(stale.code, 0);
   assert.match(stale.stderr, /stale/i);
 });

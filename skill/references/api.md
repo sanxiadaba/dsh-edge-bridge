@@ -106,9 +106,11 @@ A uid is valid until the top-level document changes. A missing/stale uid returns
 | `pdf [path] [--landscape]` | `Page.printToPDF` |
 
 Actionability checks, in order: visible → stable for two frames → hit-tested at the
-action point → enabled → editable (for `type`). The same gate applies to uid refs and
-to selectors; there is no selector bypass. Failures use `NOT_VISIBLE`, `NOT_STABLE`,
-`OBSCURED`, `DISABLED` or `NOT_EDITABLE`.
+action point → enabled → editable (for `type`). Editable means a text input/textarea
+or contenteditable element; checkbox, radio, file input, select and readonly fields
+are rejected. The same gate applies to uid refs and to selectors; there is no selector
+bypass. Failures use `NOT_VISIBLE`, `NOT_STABLE`, `OBSCURED`, `DISABLED` or
+`NOT_EDITABLE`.
 
 Acting commands return:
 
@@ -275,6 +277,7 @@ non-negative numbers.
 | `browser_console` | clear/level/filter, `live` |
 | `browser_network` | filter/failedOnly/clear, `live` |
 | `browser_network_body` | requestId, `live` |
+| `browser_dialog` | read (no flags) or `accept`/`dismiss` + `promptText`, `live` |
 | `browser_cdp` | raw method/params, `live` |
 
 ## Limitations

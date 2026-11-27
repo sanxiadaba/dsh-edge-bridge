@@ -135,6 +135,7 @@ const TOOLS = [
         tab: tabSchema,
         clear: { type: 'boolean' },
         submit: { type: 'boolean' },
+        force: { type: 'boolean', description: 'Override a tab lease held by another session.' },
         includeSnapshot: { type: 'boolean' },
       },
       required: ['text'],
@@ -146,7 +147,7 @@ const TOOLS = [
     description: 'Navigate the selected tab and return the resulting URL/title plus a change summary.',
     inputSchema: {
       type: 'object',
-      properties: { url: { type: 'string' }, tab: tabSchema, includeSnapshot: { type: 'boolean' } },
+      properties: { url: { type: 'string' }, tab: tabSchema, force: { type: 'boolean' }, includeSnapshot: { type: 'boolean' } },
       required: ['url'],
       additionalProperties: false,
     },
@@ -160,6 +161,7 @@ const TOOLS = [
         action: { type: 'string', enum: ['list', 'new', 'close', 'activate'] },
         tab: tabSchema,
         url: { type: 'string' },
+        force: { type: 'boolean', description: 'Override a tab lease held by another session.' },
         live: { type: 'boolean', description: 'Target the user’s daily Edge instead of the automation profile.' },
       },
       required: ['action'],
@@ -245,6 +247,21 @@ const TOOLS = [
     },
   },
   {
+    name: 'browser_dialog',
+    description:
+      'Read or answer a pending JavaScript dialog. With neither accept nor dismiss it is read-only; use accept/dismiss to handle it.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tab: tabSchema,
+        accept: { type: 'boolean' },
+        dismiss: { type: 'boolean' },
+        promptText: { type: 'string' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'browser_cdp',
     description: 'Raw Chrome DevTools Protocol escape hatch for anything the other tools do not wrap.',
     inputSchema: {
@@ -296,12 +313,12 @@ async function dispatch(name, args) {
         );
       }
       if (args.action === 'new') {
-        return textResult(JSON.stringify(await call('/tabs/new', { url: args.url || 'about:blank', live: Boolean(args.live) }), null, 2));
+        return textResult(JSON.stringify(await call('/tabs/new', { url: args.url || 'about:blank', live: Boolean(args.live), force: Boolean(args.force) }), null, 2));
       }
       if (args.action === 'close') {
-        return textResult(JSON.stringify(await call('/tabs/close', { tab: args.tab, live: Boolean(args.live) }), null, 2));
+        return textResult(JSON.stringify(await call('/tabs/close', { tab: args.tab, live: Boolean(args.live), force: Boolean(args.force) }), null, 2));
       }
-      return textResult(JSON.stringify(await call('/tabs/activate', { tab: args.tab, live: Boolean(args.live) }), null, 2));
+      return textResult(JSON.stringify(await call('/tabs/activate', { tab: args.tab, live: Boolean(args.live), force: Boolean(args.force) }), null, 2));
     }
     case 'browser_screenshot': {
       const data = await call('/screenshot', {
@@ -371,6 +388,16 @@ async function dispatch(name, args) {
         requestId: args.requestId,
       });
       return textResult(data.body);
+    }
+    case 'browser_dialog': {
+      const data = await call('/dialog', {
+        ...base,
+        live: Boolean(args.live),
+        accept: args.accept,
+        dismiss: args.dismiss,
+        promptText: args.promptText,
+      });
+      return textResult(JSON.stringify(data, null, 2));
     }
     case 'browser_cdp': {
       const data = await call('/cdp', {

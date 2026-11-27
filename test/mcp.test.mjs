@@ -100,6 +100,11 @@ test('MCP initialize, tools/list and a snapshot→click round trip', { timeout: 
   assert.ok(names.includes('browser_snapshot'));
   assert.ok(names.includes('browser_click'));
   assert.ok(names.includes('browser_tabs'));
+  assert.ok(names.includes('browser_dialog'));
+  const typeTool = list.result.tools.find((tool) => tool.name === 'browser_type');
+  assert.ok(typeTool.inputSchema.properties.force, 'type exposes the lease override');
+  const dialogResult = await tool('browser_dialog', {});
+  assert.match(dialogResult, /"dialog": null/);
 
   const nav = await tool('browser_navigate', { url: `${fixture.base}/basic` });
   assert.match(nav, /Basic Fixture|"url"/);

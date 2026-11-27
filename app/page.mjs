@@ -93,6 +93,9 @@ function globToRegExp(pattern) {
 // enabled/editable state and a two-frame stability sample.
 const ACTIONABILITY_FN = `async function () {
   const el = this;
+  if (!el || el.nodeType !== 1) {
+    return { tag: '#text', id: '', cls: '', text: '', x: 0, y: 0, w: 0, h: 0, visible: false, hit: false, disabled: false, editable: false, stable: false };
+  }
   const tag = (el.tagName || '').toLowerCase();
   const waitFrame = () =>
     new Promise((resolve) => {
@@ -124,7 +127,15 @@ const ACTIONABILITY_FN = `async function () {
   const top = root && root.elementFromPoint ? root.elementFromPoint(x, y) : document.elementFromPoint(x, y);
   const hit = Boolean(top) && (top === el || el.contains(top) || top.contains(el));
   const disabled = Boolean(el.disabled) || el.getAttribute('aria-disabled') === 'true' || Boolean(el.closest('[inert]'));
-  const editable = tag === 'input' || tag === 'textarea' || tag === 'select' || el.isContentEditable === true;
+  const inputType = tag === 'input' ? String(el.type || 'text').toLowerCase() : '';
+  const textInput =
+    (tag === 'input' &&
+      !['checkbox', 'radio', 'file', 'button', 'submit', 'reset', 'range', 'color', 'hidden', 'image'].includes(
+        inputType,
+      ) &&
+      !el.readOnly) ||
+    (tag === 'textarea' && !el.readOnly);
+  const editable = !disabled && (textInput || el.isContentEditable === true);
   const r1 = rect();
   await waitFrame();
   const r2 = rect();
@@ -238,10 +249,16 @@ export function selectorExpression(selector) {
     return `(() => {
       const t = ${JSON.stringify(text)};
       const els = [...document.querySelectorAll('body *')];
-      const exact = els.filter((e) => ((e.innerText || '').trim() === t));
+      const label = (e) => {
+        const own = (e.innerText || '').trim();
+        if (own) return own;
+        const labelled = e.labels ? [...e.labels].map((l) => (l.innerText || '').trim()).join(' ') : '';
+        return (labelled || e.getAttribute('aria-label') || e.getAttribute('placeholder') || e.getAttribute('title') || e.value || '').trim();
+      };
+      const exact = els.filter((e) => label(e) === t);
       if (exact.length) return exact[exact.length - 1];
-      const partial = els.filter((e) => ((e.innerText || '').includes(t)));
-      partial.sort((a, b) => ((a.innerText || '').length - (b.innerText || '').length));
+      const partial = els.filter((e) => label(e).includes(t));
+      partial.sort((a, b) => (label(a).length - label(b).length));
       return partial[0] || null;
     })()`;
   }
@@ -287,6 +304,7 @@ export class PageSession {
     this.dialogs = [];
     this.pendingDialog = null;
     this.lastDialog = null;
+    this.dialogSeq = 0;
     this.dialogPolicy = 'dismiss';
     this.downloads = [];
     this.deviceMetrics = null;
@@ -432,6 +450,7 @@ export class PageSession {
           url: params.url,
         };
         this.dialogs.push(dialog);
+        dialog.seq = ++this.dialogSeq;
         this.lastDialog = dialog;
         if (this.dialogs.length > 200) this.dialogs.shift();
         this.pendingDialog = dialog;
@@ -619,7 +638,7 @@ export class PageSession {
       title: this.title,
       ready: live?.ready || null,
       generation: this.refs.generation,
-      dialog: dialog ? { type: dialog.type, message: String(dialog.message || '').slice(0, 200) } : null,
+      dialog: dialog ? { type: dialog.type, message: String(dialog.message || '').slice(0, 200), seq: dialog.seq || 0 } : null,
     };
   }
 
@@ -818,7 +837,8 @@ export class PageSession {
   }
 
   async releaseObject(objectId) {
-    if (objectId) await this.cdp.send('Runtime.releaseObject', { objectId }).catch(() => {});
+    if (!objectId) return;
+    await this.cdp.send('Runtime.releaseObject', { objectId }, { timeout: 2000 }).catch(() => {});
   }
 
   async click({ selector, uid, x, y, button = 'left', count = 1, modifiers = 0, force = false } = {}) {
@@ -922,6 +942,7 @@ export class PageSession {
 
   async type({ selector, uid, text = '', clear = false, submit = false, delay = 0 } = {}) {
     this.assertNoDialog();
+    if (!selector && !uid) throw new Error('type needs a selector or uid');
     await this.bringToFront();
     let objectId = null;
     if (uid) {
@@ -1033,8 +1054,12 @@ export class PageSession {
     }
   }
 
-  async waitFor({ selector, fn, timeout = 15000, interval = 150, frame } = {}) {
+  async waitFor({ selector, uid, fn, timeout = 15000, interval = 150, frame } = {}) {
     const deadline = Date.now() + timeout;
+    if (uid) {
+      if (!this.refs.get(uid)) throw staleRefError(uid, this.refs.generation);
+      return { ok: true, tab: this.id, uid, elapsed: 0 };
+    }
     let lastError = null;
     while (Date.now() < deadline) {
       try {
@@ -1256,6 +1281,12 @@ export class PageSession {
       lines = lines.filter((entry) => entry.line.toLowerCase().includes(needle));
     }
     if (boxes) await this.#addBoxes(lines);
+    // A ref that is not in the returned snapshot must not remain resolvable:
+    // max-nodes/find are contracts about which refs are current.
+    const visible = new Set(lines.map((entry) => entry.uid).filter(Boolean));
+    for (const uid of [...this.refs.byUid.keys()]) {
+      if (!visible.has(uid)) this.refs.byUid.delete(uid);
+    }
     return {
       ok: true,
       tab: this.id,
@@ -1488,12 +1519,19 @@ export class PageSession {
     });
     const objectId = evaluated.result?.objectId;
     if (!objectId) throw new Error(`file input not found: ${selector}`);
+    let fileObjectId = objectId;
     try {
-      await this.cdp.send('DOM.setFileInputFiles', { files: resolved, objectId });
+      const control = await this.#callOn(
+        objectId,
+        'function () { return (this.tagName === "LABEL" && this.control) ? this.control : this; }',
+      );
+      if (control.result?.objectId) fileObjectId = control.result.objectId;
+      await this.cdp.send('DOM.setFileInputFiles', { files: resolved, objectId: fileObjectId });
+      return { ok: true, tab: this.id, selector, files: resolved };
     } finally {
-      await this.cdp.send('Runtime.releaseObject', { objectId }).catch(() => {});
+      if (fileObjectId !== objectId) await this.releaseObject(fileObjectId);
+      await this.releaseObject(objectId);
     }
-    return { ok: true, tab: this.id, selector, files: resolved };
   }
 
   async pdf({ file, landscape = false, printBackground = true } = {}) {

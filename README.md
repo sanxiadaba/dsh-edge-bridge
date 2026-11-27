@@ -18,7 +18,7 @@ Most browser tools for agents launch a fresh browser you then have to log into a
 Version 2 adds the layer the agent-facing tools converged on:
 
 - **Snapshots with refs.** `snapshot` returns an accessibility tree where every DOM-backed node has an opaque `uid` (`e12`). `click`/`type`/`hover` accept that uid. Refs expire on navigation and fail with a `STALE_REF` error instead of clicking the wrong node.
-- **Actionability before input.** visible → stable for two frames → hit-tested at the click point → enabled/editable. `--force` is the explicit override.
+- **Actionability before input.** visible → stable for two frames → hit-tested at the click point → enabled/editable. Editable means a text input/textarea/contenteditable, not a checkbox, file input, select or readonly field. `--force` is the explicit override.
 - **Truthful results.** Every acting command returns `changed` (`url`, `title`, `generation`, `dialog`) after a short settle, not just `ok:true`.
 - **Sessions and tab leases.** Two agents can share one browser; each session has its own selected tab, and a tab is owned by the session that created or first drove it.
 - **MCP.** `dshedge-mcp` exposes the same surface as Model Context Protocol tools over stdio.
@@ -104,7 +104,7 @@ Generic MCP client config:
 }
 ```
 
-Tools: `browser_snapshot`, `browser_click`, `browser_type`, `browser_navigate`, `browser_tabs`, `browser_screenshot`, `browser_evaluate`, `browser_wait`, `browser_console`, `browser_network`, `browser_network_body`, `browser_cdp`.
+Tools: `browser_snapshot`, `browser_click`, `browser_type`, `browser_navigate`, `browser_tabs`, `browser_screenshot`, `browser_evaluate`, `browser_wait`, `browser_console`, `browser_network`, `browser_network_body`, `browser_dialog`, `browser_cdp`.
 
 The MCP server is a facade over the same HTTP API; it does not open a second browser. Each MCP process gets its own session id, so two clients do not fight over the selected tab.
 

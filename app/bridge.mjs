@@ -701,12 +701,13 @@ async function actWithChange(page, body, fn) {
     page.browser.setActive(session, page.id);
   }
   const since = Date.now();
+  const settleMs = Number.isFinite(Number(body.settle)) ? Math.max(0, Number(body.settle)) : 300;
   const tabsBefore = page.browser
     ? await page.browser.list({ ensure: false, session }).catch(() => [])
     : [];
   const before = await page.captureState();
   const result = await fn();
-  await page.settle(Number.isFinite(Number(body.settle)) ? Number(body.settle) : 300);
+  await page.settle(settleMs);
   const after = await page.captureState();
   const changed = {};
   for (const key of ['url', 'title', 'generation', 'dialog']) {
@@ -721,15 +722,22 @@ async function actWithChange(page, body, fn) {
     newTabs.push(...(page.browser?.newTargetsSince(since) || []));
   }
   if (newTabs.length) changed.newTabs = newTabs;
-  const out = { ok: true, ...result, changed };
+  const out = { ok: true, ...result, changed, settled: settleMs };
   if (body.includeSnapshot) {
     out.snapshot = await page.snapshot({
-      maxNodes: body.maxNodes === undefined ? 4000 : Number(body.maxNodes),
-      depth: body.depth === undefined ? Infinity : Number(body.depth),
+      maxNodes: parseCount(body.maxNodes, 4000, 'maxNodes'),
+      depth: body.depth === undefined ? Infinity : parseCount(body.depth, Infinity, 'depth'),
       boxes: Boolean(body.boxes),
     });
   }
   return out;
+}
+
+function parseCount(value, fallback, name) {
+  if (value === undefined) return fallback;
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < 0) throw new Error(`${name} must be a non-negative integer`);
+  return n;
 }
 
 function readBody(req) {
@@ -993,7 +1001,7 @@ const routes = {
 
   '/hover': async (body) => {
     const page = await resolvePage(body);
-    return await page.hover(body);
+    return await actWithChange(page, body, () => page.hover(body));
   },
 
   '/type': async (body) => {
@@ -1008,7 +1016,7 @@ const routes = {
 
   '/scroll': async (body) => {
     const page = await resolvePage(body);
-    return await page.scroll(body);
+    return await actWithChange(page, body, () => page.scroll(body));
   },
 
   '/wait': async (body) => {
@@ -1029,8 +1037,8 @@ const routes = {
   '/snapshot': async (body) => {
     const page = await resolvePage(body);
     return await page.snapshot({
-      maxNodes: body.maxNodes === undefined ? 4000 : Number(body.maxNodes),
-      depth: body.depth === undefined ? Infinity : Number(body.depth),
+      maxNodes: parseCount(body.maxNodes, 4000, 'maxNodes'),
+      depth: body.depth === undefined ? Infinity : parseCount(body.depth, Infinity, 'depth'),
       boxes: Boolean(body.boxes),
       find: body.find,
       frame: body.frame,
@@ -1116,7 +1124,7 @@ const routes = {
 
   '/upload': async (body) => {
     const page = await resolvePage(body);
-    return await page.upload(body);
+    return await actWithChange(page, body, () => page.upload(body));
   },
 
   '/pdf': async (body) => {
@@ -1212,22 +1220,14 @@ const server = http.createServer(async (req, res) => {
       ok: true,
       app: 'dsh-edge-bridge',
       version: VERSION,
-      pid: process.pid,
       cdpPort: CDP_PORT,
       edgeConnected: Boolean(edgeVersion),
       edge: edgeVersion?.Browser || null,
-      tabs: browser.pages.size,
       live: {
         connected: Boolean(liveVersion),
         port: LIVE_CDP_PORT,
       },
     });
-    return;
-  }
-
-  if (req.method === 'OPTIONS') {
-    res.writeHead(204);
-    res.end();
     return;
   }
 

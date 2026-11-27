@@ -45,6 +45,10 @@ function Install-Tree([string]$Source, [string]$Dest) {
 # installed bridge always runs the code and reads the docs from the repository.
 Install-Tree (Join-Path $repo 'app') $app
 Install-Tree (Join-Path $repo 'skill') $skill
+if ($Copy) {
+  # version.mjs reads ../package.json; a copied runtime needs it too.
+  Copy-Item (Join-Path $repo 'package.json') (Split-Path $app) -Force
+}
 
 $cli = Join-Path $app 'cli.mjs'
 $cmd = @"

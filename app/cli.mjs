@@ -111,6 +111,12 @@ function clampTimeout(value, fallback) {
   return Math.min(Math.max(1, Math.trunc(n)), 2 ** 31 - 1);
 }
 
+function intFlag(value, name, { min = 0 } = {}) {
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < min) throw new Error(`${name} must be an integer >= ${min}`);
+  return n;
+}
+
 async function health(port) {
   try {
     const res = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(1500) });
@@ -157,7 +163,7 @@ async function ensureBridge() {
       if (fresh?.pid) {
         try {
           process.kill(fresh.pid, 0);
-          pidAlive = true;
+          pidAlive = pidIsBridge(fresh.pid);
         } catch {
           pidAlive = false;
         }
@@ -505,11 +511,11 @@ async function main() {
           return;
         }
         process.stdout.write(
-          `bridge: running pid=${d.health.pid} http=127.0.0.1:${d.state.port} cdp=127.0.0.1:${d.health.cdpPort}\n`,
+          `bridge: running pid=${d.state?.pid ?? '?'} http=127.0.0.1:${d.state.port} cdp=127.0.0.1:${d.health.cdpPort}\n`,
         );
         process.stdout.write(`automation edge: ${d.health.edge || 'not connected'}\n`);
         process.stdout.write(`automation profile: ${d.state?.profile || d.health.profile || path.join(DATA_DIR, 'edge-profile')}\n`);
-        process.stdout.write(`attached pages: ${d.health.tabs}\n`);
+        process.stdout.write(`edge connected: ${d.health.edgeConnected ? 'yes' : 'no'}\n`);
         const live = d.health.live;
         if (live) {
           process.stdout.write(
@@ -560,7 +566,10 @@ async function main() {
     }
 
     case 'detach': {
-      const data = await call('/tabs/detach', { tab: pos[0] ?? flags.tab }, flags);
+      const data = await call('/tabs/detach', {
+        tab: pos[0] ?? flags.tab,
+        force: Boolean(flags.force),
+      }, flags);
       emit(flags, data, (d) => process.stdout.write(`detached ${d.tab}\n`));
       return;
     }
@@ -839,8 +848,8 @@ async function main() {
     case 'snap': {
       const data = await call('/snapshot', {
         tab: flags.tab,
-        maxNodes: flags['max-nodes'] !== undefined ? Number(flags['max-nodes']) : undefined,
-        depth: flags.depth !== undefined ? Number(flags.depth) : undefined,
+        maxNodes: flags['max-nodes'] !== undefined ? intFlag(flags['max-nodes'], '--max-nodes') : undefined,
+        depth: flags.depth !== undefined ? intFlag(flags.depth, '--depth') : undefined,
         boxes: Boolean(flags.boxes),
         find: flags.find,
         frame: flags.frame,
@@ -1087,7 +1096,7 @@ async function main() {
         tab: flags.tab === 'browser' ? 'browser' : flags.tab,
         method: pos[0],
         params,
-        sessionId: flags['cdp-session'],
+        sessionId: flags['cdp-session'] ?? flags.session,
         timeout: Number(flags.timeout || 120000),
       }, flags);
       emit(flags, data, (d) => process.stdout.write(JSON.stringify(d.result, null, 2) + '\n'));

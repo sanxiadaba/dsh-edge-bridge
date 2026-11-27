@@ -13,7 +13,11 @@ const basic = page(
   <button id="btn" onmouseover="this.dataset.hover='1'" onclick="document.getElementById('out').textContent='clicked'">Click me</button>
   <button id="disabled" disabled>Disabled</button>
   <input id="hidden" style="display:none">
+  <input id="readonly" readonly value="locked">
+  <input id="check" type="checkbox">
+  <select id="sel"><option value="a">Alpha</option></select>
   <div id="plain">plain text</div>
+  <div id="edit" contenteditable="true"></div>
   <div id="out">idle</div>
   <input id="name" placeholder="name">
   <input id="number" type="number" value="42">
@@ -55,7 +59,7 @@ const form = page(
 
 const dialog = page(
   'Dialog Fixture',
-  `<button id="alert" onclick="alert('hello-dialog'); window.__alerted=1">Alert</button>
+  `<button id="alert" onclick="alert('hello-dialog'); window.__alerted=(window.__alerted||0)+1">Alert</button>
    <button id="confirm" onclick="window.__confirmResult = confirm('sure?')">Confirm</button>
    <button id="prompt" onclick="window.__promptResult = prompt('name?', 'default')">Prompt</button>
    <div id="result"></div>`,
@@ -81,7 +85,7 @@ const slow = page(
 
 const upload = page(
   'Upload Fixture',
-  `<input id="file" type="file"><div id="picked"></div>
+  `<label for="file">Upload file</label><input id="file" type="file"><div id="picked"></div>
    <script>document.getElementById('file').addEventListener('change', (e) => {
      document.getElementById('picked').textContent = e.target.files[0] ? e.target.files[0].name : '';
    });</script>`,
