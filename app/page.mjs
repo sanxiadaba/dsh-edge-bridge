@@ -627,6 +627,10 @@ export class PageSession {
     await sleep(ms);
   }
 
+  async bringToFront() {
+    await this.cdp.send('Page.bringToFront').catch(() => {});
+  }
+
   async refreshLocation() {
     try {
       const live = await this.evaluate('({ url: location.href, title: document.title })', {
@@ -819,6 +823,7 @@ export class PageSession {
 
   async click({ selector, uid, x, y, button = 'left', count = 1, modifiers = 0, force = false } = {}) {
     this.assertNoDialog();
+    await this.bringToFront();
     let info = null;
     let objectId = null;
     let release = null;
@@ -890,6 +895,7 @@ export class PageSession {
 
   async hover({ selector, uid, x, y, modifiers = 0 } = {}) {
     this.assertNoDialog();
+    await this.bringToFront();
     let info = null;
     let objectId = null;
     if (uid) {
@@ -916,6 +922,7 @@ export class PageSession {
 
   async type({ selector, uid, text = '', clear = false, submit = false, delay = 0 } = {}) {
     this.assertNoDialog();
+    await this.bringToFront();
     let objectId = null;
     if (uid) {
       const resolved = await this.resolveUid(uid);
@@ -993,6 +1000,7 @@ export class PageSession {
 
   async scroll({ x, y, deltaX = 0, deltaY = 0, selector, uid } = {}) {
     this.assertNoDialog();
+    await this.bringToFront();
     let objectId = null;
     if (uid) {
       const info = await this.elementInfoByUid(uid);
