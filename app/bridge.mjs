@@ -742,7 +742,10 @@ async function actWithChange(page, body, fn) {
 
 function parseCount(value, fallback, name) {
   if (value === undefined) return fallback;
-  if (typeof value === 'boolean' || value === null || value === '') {
+  if (typeof value !== 'number' && typeof value !== 'string') {
+    throw new Error(`${name} must be a non-negative integer`);
+  }
+  if (typeof value === 'string' && !value.trim()) {
     throw new Error(`${name} must be a non-negative integer`);
   }
   const n = Number(value);

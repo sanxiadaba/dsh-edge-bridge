@@ -822,7 +822,7 @@ export class PageSession {
 
   // Resolve any selector to a DOM node and run the exact same actionability
   // probe used for uid refs. The selector path must not be a bypass.
-  async selectorTarget(selector) {
+  async resolveSelectorObject(selector) {
     let evaluated;
     try {
       evaluated = await this.cdp.send('Runtime.evaluate', {
@@ -838,6 +838,11 @@ export class PageSession {
     }
     const objectId = evaluated.result?.objectId;
     if (!objectId) throw actionError('NOT_FOUND', `element not found: ${selector}`);
+    return objectId;
+  }
+
+  async selectorTarget(selector) {
+    const objectId = await this.resolveSelectorObject(selector);
     try {
       const info = await this.#callOn(objectId, ACTIONABILITY_FN);
       if (info.exceptionDetails || !info.result?.value) {
@@ -873,14 +878,19 @@ export class PageSession {
       x = info.x;
       y = info.y;
     } else if (selector) {
+      if (force) {
+        const forcedId = await this.resolveSelectorObject(selector);
+        try {
+          await this.#callOn(forcedId, 'function () { this.click(); return true; }');
+        } finally {
+          await this.releaseObject(forcedId);
+        }
+        return { ok: true, forced: true, tab: this.id };
+      }
       const target = await this.selectorTarget(selector);
       objectId = target.objectId;
       release = objectId;
       info = target.info;
-      if (force) {
-        await this.#callOn(objectId, 'function () { this.click(); return true; }');
-        return { ok: true, forced: true, tab: this.id, element: info };
-      }
       this.assertActionable(info, { force });
       x = info.x;
       y = info.y;
@@ -927,21 +937,21 @@ export class PageSession {
     };
   }
 
-  async hover({ selector, uid, x, y, modifiers = 0 } = {}) {
+  async hover({ selector, uid, x, y, modifiers = 0, force = false } = {}) {
     this.assertNoDialog();
     await this.bringToFront();
     let info = null;
     let objectId = null;
     if (uid) {
       info = await this.elementInfoByUid(uid);
-      this.assertActionable(info);
+      this.assertActionable(info, { force });
       x = info.x;
       y = info.y;
     } else if (selector) {
       const target = await this.selectorTarget(selector);
       objectId = target.objectId;
       info = target.info;
-      this.assertActionable(info);
+      this.assertActionable(info, { force });
       x = info.x;
       y = info.y;
     }
@@ -954,7 +964,7 @@ export class PageSession {
     }
   }
 
-  async type({ selector, uid, text = '', clear = false, submit = false, delay = 0 } = {}) {
+  async type({ selector, uid, text = '', clear = false, submit = false, delay = 0, force = false } = {}) {
     this.assertNoDialog();
     if (!selector && !uid) throw new Error('type needs a selector or uid');
     await this.bringToFront();
@@ -962,12 +972,12 @@ export class PageSession {
     if (uid) {
       const resolved = await this.resolveUid(uid);
       const info = await this.elementInfoByUid(uid);
-      this.assertActionable(info, { editable: true });
+      this.assertActionable(info, { editable: true, force });
       await this.cdp.send('DOM.focus', { backendNodeId: resolved.ref.backendNodeId });
     } else if (selector) {
       const target = await this.selectorTarget(selector);
       objectId = target.objectId;
-      this.assertActionable(target.info, { editable: true });
+      this.assertActionable(target.info, { editable: true, force });
       await this.#callOn(objectId, `function () {
         this.focus();
         try { if (this.select) this.select(); } catch { /* number/date inputs reject select() */ }
@@ -1033,19 +1043,19 @@ export class PageSession {
     await sleep(20);
   }
 
-  async scroll({ x, y, deltaX = 0, deltaY = 0, selector, uid } = {}) {
+  async scroll({ x, y, deltaX = 0, deltaY = 0, selector, uid, force = false } = {}) {
     this.assertNoDialog();
     await this.bringToFront();
     let objectId = null;
     if (uid) {
       const info = await this.elementInfoByUid(uid);
-      this.assertActionable(info);
+      this.assertActionable(info, { force });
       x = info.x;
       y = info.y;
     } else if (selector) {
       const target = await this.selectorTarget(selector);
       objectId = target.objectId;
-      this.assertActionable(target.info);
+      this.assertActionable(target.info, { force });
       x = target.info.x;
       y = target.info.y;
     }
@@ -1072,7 +1082,9 @@ export class PageSession {
     const deadline = Date.now() + timeout;
     if (uid) {
       const { objectId } = await this.resolveUid(uid);
+      const alive = await this.#callOn(objectId, 'function () { return this.isConnected !== false; }');
       await this.releaseObject(objectId);
+      if (!alive.result?.value) throw staleRefError(uid, this.refs.generation);
       return { ok: true, tab: this.id, uid, elapsed: 0 };
     }
     let lastError = null;
@@ -1285,7 +1297,7 @@ export class PageSession {
     let frameId;
     if (frame) frameId = (await this.resolveFrame(frame)).id;
     const res = await this.cdp.send('Accessibility.getFullAXTree', frameId ? { frameId } : {}, { timeout: 60000 });
-    this.refs.beginSnapshot();
+    if (!frame) this.refs.beginSnapshot();
     const rendered = renderAxTree(res.nodes || [], {
       maxNodes,
       maxDepth: depth,

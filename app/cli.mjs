@@ -112,7 +112,10 @@ function clampTimeout(value, fallback) {
 }
 
 function intFlag(value, name, { min = 0 } = {}) {
-  if (typeof value === 'boolean' || value === null || value === '') {
+  if (typeof value !== 'number' && typeof value !== 'string') {
+    throw new Error(`${name} must be an integer >= ${min}`);
+  }
+  if (typeof value === 'string' && !value.trim()) {
     throw new Error(`${name} must be an integer >= ${min}`);
   }
   const n = Number(value);
@@ -215,9 +218,8 @@ async function rawCall(state, pathname, body = {}, timeout = 180000) {
 }
 
 async function call(pathname, body = {}, flags = {}) {
-  // `--session` is the bridge session. A CDP flat session is a different id
-  // and travels as `sessionId`; mixing them would target the wrong session.
-  if (flags.session && pathname !== '/cdp') body.session = String(flags.session);
+  // `--session` routes the tab; `--cdp-session` is the raw CDP flat session.
+  if (flags.session) body.session = String(flags.session);
   if (flags.live && pathname !== '/ensure' && pathname !== '/shutdown') {
     body.live = true;
   }
