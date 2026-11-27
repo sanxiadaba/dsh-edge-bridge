@@ -83,12 +83,27 @@ function actionError(code, message) {
   return err;
 }
 
+function globToRegExp(pattern) {
+  const escaped = String(pattern).replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
+  return new RegExp(`^${escaped}$`);
+}
+
 // Runs in the page against the element resolved from a snapshot uid. Returns
 // everything the actionability gate needs: visibility, event reception,
 // enabled/editable state and a two-frame stability sample.
 const ACTIONABILITY_FN = `async function () {
   const el = this;
   const tag = (el.tagName || '').toLowerCase();
+  const waitFrame = () =>
+    new Promise((resolve) => {
+      // requestAnimationFrame never fires in a hidden/background tab, and a
+      // frozen waiter would make every uid action look stale. Timers still do.
+      if (document.visibilityState === 'hidden') {
+        setTimeout(resolve, 50);
+      } else {
+        requestAnimationFrame(() => requestAnimationFrame(resolve));
+      }
+    });
   const rect = () => {
     const r = el.getBoundingClientRect();
     return { x: r.x, y: r.y, w: r.width, h: r.height };
@@ -98,7 +113,7 @@ const ACTIONABILITY_FN = `async function () {
   } catch {
     el.scrollIntoView({ block: 'center', inline: 'center' });
   }
-  await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  await waitFrame();
   const r = rect();
   const style = getComputedStyle(el);
   const visible =
@@ -111,7 +126,7 @@ const ACTIONABILITY_FN = `async function () {
   const disabled = Boolean(el.disabled) || el.getAttribute('aria-disabled') === 'true' || Boolean(el.closest('[inert]'));
   const editable = tag === 'input' || tag === 'textarea' || tag === 'select' || el.isContentEditable === true;
   const r1 = rect();
-  await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  await waitFrame();
   const r2 = rect();
   const stable =
     Math.abs(r1.x - r2.x) < 0.5 &&
@@ -277,6 +292,8 @@ export class PageSession {
     this.userAgentOverride = null;
     this.frameContexts = new Map();
     this.refs = new RefRegistry();
+    this.routes = [];
+    this.fetchEnabled = false;
     this.connected = true;
     this.enabled = false;
 
@@ -429,6 +446,10 @@ export class PageSession {
       }
       case 'Page.javascriptDialogClosed': {
         this.pendingDialog = null;
+        break;
+      }
+      case 'Fetch.requestPaused': {
+        this.#handlePaused(params).catch((err) => this.log(`fetch route failed: ${err.message}`));
         break;
       }
       default:
@@ -601,6 +622,51 @@ export class PageSession {
 
   async settle(ms = 300) {
     await sleep(ms);
+  }
+
+  async setRoutes(routes = []) {
+    this.routes = Array.isArray(routes) ? routes.slice() : [];
+    if (this.routes.length && !this.fetchEnabled) {
+      await this.cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
+      this.fetchEnabled = true;
+    } else if (!this.routes.length && this.fetchEnabled) {
+      await this.cdp.send('Fetch.disable').catch(() => {});
+      this.fetchEnabled = false;
+    }
+    return { ok: true, tab: this.id, routes: this.routes, enabled: this.fetchEnabled };
+  }
+
+  async #handlePaused(params) {
+    const url = params.request?.url || '';
+    const route = this.routes.find((candidate) => {
+      try {
+        return globToRegExp(candidate.pattern).test(url);
+      } catch {
+        return false;
+      }
+    });
+    if (!route) {
+      await this.cdp.send('Fetch.continueRequest', { requestId: params.requestId }).catch(() => {});
+      return;
+    }
+    if (route.abort) {
+      await this.cdp
+        .send('Fetch.failRequest', { requestId: params.requestId, errorReason: route.errorReason || 'Aborted' })
+        .catch(() => {});
+      return;
+    }
+    const headers = Object.entries(route.headers || { 'content-type': route.contentType || 'application/json' }).map(
+      ([name, value]) => ({ name, value: String(value) }),
+    );
+    const body = Buffer.from(String(route.body ?? ''), 'utf8').toString('base64');
+    await this.cdp
+      .send('Fetch.fulfillRequest', {
+        requestId: params.requestId,
+        responseCode: Number(route.status) || 200,
+        responseHeaders: headers,
+        body,
+      })
+      .catch(() => {});
   }
 
   async waitForDocumentChange(before, timeout = 30000) {
@@ -1169,14 +1235,27 @@ export class PageSession {
       err.message += ` [session ${this.id}, refs ${this.refs.byUid.size}]`;
       throw err;
     }
-    let object;
-    try {
-      ({ object } = await this.cdp.send('DOM.resolveNode', { backendNodeId: ref.backendNodeId }, { timeout: 5000 }));
-    } catch {
-      throw staleRefError(uid, this.refs.generation);
+    let lastError = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const { object } = await this.cdp.send(
+          'DOM.resolveNode',
+          { backendNodeId: ref.backendNodeId },
+          { timeout: 8000 },
+        );
+        if (object?.objectId) return { ref, objectId: object.objectId };
+        lastError = new Error('DOM.resolveNode returned no object');
+      } catch (err) {
+        lastError = err;
+      }
+      // A background/frozen renderer can miss DOM.resolveNode for a while.
+      // Bringing the tab to front wakes it; then retry once.
+      await this.cdp.send('Page.bringToFront').catch(() => {});
+      await sleep(200);
     }
-    if (!object?.objectId) throw staleRefError(uid, this.refs.generation);
-    return { ref, objectId: object.objectId };
+    const err = staleRefError(uid, this.refs.generation);
+    err.message += ` [backendNodeId ${ref.backendNodeId}; ${lastError?.message || 'no object'}]`;
+    throw err;
   }
 
   async #callOn(objectId, functionDeclaration, timeout = 10000) {
@@ -1198,11 +1277,15 @@ export class PageSession {
     let res;
     try {
       res = await this.#callOn(objectId, ACTIONABILITY_FN);
-    } catch {
-      throw staleRefError(uid, this.refs.generation);
+    } catch (err) {
+      const wrapped = staleRefError(uid, this.refs.generation);
+      wrapped.message += ` [actionability failed: ${err.message}]`;
+      throw wrapped;
     }
     if (res.exceptionDetails || !res.result?.value) {
-      throw staleRefError(uid, this.refs.generation);
+      const wrapped = staleRefError(uid, this.refs.generation);
+      wrapped.message += ` [actionability returned no value: ${res.exceptionDetails?.text || 'empty'}]`;
+      throw wrapped;
     }
     return { ...res.result.value, uid, backendNodeId: ref.backendNodeId, role: ref.role };
   }
@@ -1237,6 +1320,56 @@ export class PageSession {
   async clearCookies() {
     await this.cdp.send('Network.clearBrowserCookies');
     return { ok: true, tab: this.id };
+  }
+
+  async exportState() {
+    const res = await this.cdp.send('Network.getCookies', { urls: [this.url] });
+    const localStorage = await this.evaluate(`(() => {
+      const out = {};
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        out[key] = localStorage.getItem(key);
+      }
+      return out;
+    })()`);
+    return {
+      ok: true,
+      tab: this.id,
+      url: this.url,
+      cookies: res.cookies || [],
+      localStorage: localStorage || {},
+    };
+  }
+
+  async importState(state) {
+    if (!state || typeof state !== 'object') throw new Error('state load needs a state object');
+    let cookies = 0;
+    for (const cookie of state.cookies || []) {
+      if (!cookie?.name) continue;
+      const payload = {
+        name: cookie.name,
+        value: cookie.value,
+        domain: cookie.domain,
+        path: cookie.path,
+        secure: cookie.secure,
+        httpOnly: cookie.httpOnly,
+        sameSite: cookie.sameSite,
+        expires: cookie.expires,
+      };
+      if (!cookie.domain && state.url) payload.url = state.url;
+      const result = await this.cdp.send('Network.setCookie', payload).catch(() => null);
+      if (result?.success) cookies += 1;
+    }
+    const items = state.localStorage || {};
+    const keys = Object.keys(items);
+    if (keys.length) {
+      await this.evaluate(`(() => {
+        const items = ${JSON.stringify(items)};
+        for (const [k, v] of Object.entries(items)) localStorage.setItem(k, v);
+        return true;
+      })()`);
+    }
+    return { ok: true, tab: this.id, cookies, localStorage: keys.length };
   }
 
   async storage({ area = 'local', action = 'get', key, value } = {}) {

@@ -53,6 +53,7 @@ const BOOL_FLAGS = new Set([
   'no-shortcuts',
   'boxes',
   'include-snapshot',
+  'abort',
 ]);
 
 function parseArgs(argv) {
@@ -167,6 +168,7 @@ async function rawCall(state, pathname, body = {}, timeout = 180000) {
 }
 
 async function call(pathname, body = {}, flags = {}) {
+  if (flags.session) body.session = String(flags.session);
   if (flags.live && !pathname.startsWith('/ext') && pathname !== '/ensure' && pathname !== '/shutdown') {
     body.live = true;
     if (flags.browser) body.browser = String(flags.browser);
@@ -204,7 +206,8 @@ function printTabs(tabs) {
   for (const t of tabs) {
     const mark = `${t.active ? '*' : ' '}${t.attached ? '+' : ' '}`;
     const id = String(t.id).includes(':') ? t.id : String(t.id).slice(0, 8);
-    process.stdout.write(`${mark} ${t.index}  ${id}  ${clip(t.title || '(untitled)', 60)}  ${clip(t.url, 110)}\n`);
+    const owner = t.owner ? ` [${t.owner}]` : '';
+    process.stdout.write(`${mark} ${t.index}  ${id}  ${clip(t.title || '(untitled)', 60)}  ${clip(t.url, 110)}${owner}\n`);
   }
 }
 
@@ -632,7 +635,7 @@ async function main() {
     }
 
     case 'close': {
-      const data = await call('/tabs/close', { tab: pos[0] ?? flags.tab }, flags);
+      const data = await call('/tabs/close', { tab: pos[0] ?? flags.tab, force: Boolean(flags.force) }, flags);
       emit(flags, data, (d) => {
         process.stdout.write(`closed ${d.closed}\n`);
         printTabs(d.tabs);
@@ -946,6 +949,33 @@ async function main() {
       return;
     }
 
+    case 'route': {
+      const action = (pos[0] || 'list').toLowerCase();
+      const route = {};
+      if (action === 'add') {
+        const pattern = pos[1] || flags.pattern;
+        if (!pattern) throw new Error('route add needs a pattern, e.g. "*api/data*"');
+        route.pattern = pattern;
+        route.status = flags.status !== undefined ? Number(flags.status) : 200;
+        route.contentType = flags['content-type'] || 'application/json';
+        route.abort = Boolean(flags.abort);
+        if (flags['body-file']) route.body = fs.readFileSync(flags['body-file'], 'utf8');
+        else if (flags.body !== undefined) route.body = String(flags.body);
+        if (flags.headers) route.headers = JSON.parse(String(flags.headers));
+      }
+      const data = await call('/route', { tab: flags.tab, action, route }, flags);
+      emit(flags, data, (d) => {
+        const list = d.routes || [];
+        for (const item of list) {
+          process.stdout.write(
+            `${item.abort ? 'abort' : `status=${item.status || 200}`}  ${item.pattern}  ${item.contentType || ''}\n`,
+          );
+        }
+        process.stdout.write(`(${list.length} routes, interception ${d.enabled ? 'on' : 'off'})\n`);
+      });
+      return;
+    }
+
     case 'cookies': {
       const body = { tab: flags.tab, action: 'get', urls: flags.url ? [flags.url] : undefined, force: Boolean(flags.force) };
       if (flags.clear) body.action = 'clear';
@@ -1006,6 +1036,33 @@ async function main() {
         else process.stdout.write(JSON.stringify(d.value, null, 2) + '\n');
       });
       return;
+    }
+
+    case 'state': {
+      const action = (pos[0] || 'save').toLowerCase();
+      const file = pos[1] || flags.file;
+      if (!file) throw new Error('state needs a file path, e.g. "dshedge state save auth.json"');
+      const resolved = path.resolve(file);
+      if (path.resolve(resolved) === path.resolve(STATE_FILE)) {
+        throw new Error('refusing to overwrite the bridge state file; choose another path');
+      }
+      if (action === 'save') {
+        const data = await call('/state', { tab: flags.tab, action: 'save' }, flags);
+        fs.mkdirSync(path.dirname(resolved), { recursive: true });
+        fs.writeFileSync(resolved, JSON.stringify(data, null, 2));
+        emit(flags, { ok: true, path: resolved, cookies: data.cookies.length, localStorage: Object.keys(data.localStorage).length }, (d) => {
+          process.stdout.write(`${d.path}\n${d.cookies} cookies, ${d.localStorage} localStorage keys\n`);
+        });
+        return;
+      }
+      if (action === 'load') {
+        if (!fs.existsSync(resolved)) throw new Error(`state file not found: ${resolved}`);
+        const state = JSON.parse(fs.readFileSync(resolved, 'utf8'));
+        const data = await call('/state', { tab: flags.tab, action: 'load', state }, flags);
+        emit(flags, data, (d) => process.stdout.write(`loaded ${d.cookies} cookies, ${d.localStorage} localStorage keys\n`));
+        return;
+      }
+      throw new Error('state needs save or load');
     }
 
     case 'upload': {

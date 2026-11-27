@@ -423,7 +423,10 @@ test('tab churn and bridge restart soak', { timeout: 120000 }, () => {
 test('snapshot exposes uid refs and actions resolve through them', { timeout: 90000 }, () => {
   openPage(env(), `${base()}/basic`);
   // Pin the tab: refs belong to one PageSession, not to "whatever is active".
-  const tab = runOk(['tabs'], env()).json.tabs.find((t) => t.url.includes('/basic'))?.id;
+  const listed = runOk(['tabs'], env()).json.tabs;
+  const tab =
+    listed.find((t) => t.active && t.url.includes('/basic'))?.id ||
+    listed.find((t) => t.url.includes('/basic'))?.id;
   assert.ok(tab, 'the fixture tab is listed');
   const snap = runOk(['snapshot', '--tab', tab, '--boxes'], env()).json;
   assert.equal(typeof snap.generation, 'number');

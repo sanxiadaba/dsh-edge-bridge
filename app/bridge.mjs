@@ -280,6 +280,8 @@ class Browser {
     this.pages = new Map();
     this.browserCdp = null;
     this.activeId = null;
+    this.sessions = new Map();
+    this.owners = new Map();
     this.downloads = [];
     this.edgeInfo = null;
     this.headless = false;
@@ -341,7 +343,10 @@ class Browser {
         page.dispose();
         this.pages.delete(params.targetId);
       }
-      if (this.activeId === params.targetId) this.activeId = null;
+      for (const session of this.sessions.values()) {
+        if (session.activeId === params.targetId) session.activeId = null;
+      }
+      this.owners.delete(params.targetId);
     } else if (method === 'Browser.downloadWillBegin') {
       this.downloads.push({
         guid: params.guid,
@@ -387,6 +392,42 @@ class Browser {
     }
   }
 
+  session(id = 'default') {
+    const key = String(id || 'default');
+    let entry = this.sessions.get(key);
+    if (!entry) {
+      entry = { id: key, activeId: null, lastSeen: Date.now() };
+      this.sessions.set(key, entry);
+    }
+    entry.lastSeen = Date.now();
+    return entry;
+  }
+
+  activeFor(id = 'default') {
+    return this.session(id).activeId;
+  }
+
+  setActive(id, targetId) {
+    this.session(id).activeId = targetId;
+  }
+
+  // Tabs created or first mutated by a session acquire an owner. A different
+  // session gets a clear TAB_BUSY instead of silently driving someone else's
+  // tab; `force` is the explicit override.
+  assertOwner(targetId, session = 'default', force = false) {
+    const key = String(session || 'default');
+    const owner = this.owners.get(targetId);
+    if (!owner) {
+      this.owners.set(targetId, key);
+      return;
+    }
+    if (owner !== key && !force) {
+      const err = new Error(`tab ${targetId} is owned by session "${owner}"; pass force to override`);
+      err.code = 'TAB_BUSY';
+      throw err;
+    }
+  }
+
   async #browserAlive() {
     if (!this.browserCdp?.connected) return false;
     try {
@@ -411,7 +452,8 @@ class Browser {
     }
     this.pages.clear();
     this.attachPromises.clear();
-    this.activeId = null;
+    for (const session of this.sessions.values()) session.activeId = null;
+    this.owners.clear();
     try {
       cdp?.close();
     } catch {
@@ -419,15 +461,17 @@ class Browser {
     }
   }
 
-  async list({ ensure = true } = {}) {
+  async list({ ensure = true, session = 'default' } = {}) {
     const targets = (await this.listTargets({ ensure })).filter((t) => t.type === 'page');
+    const activeId = this.activeFor(session);
     return targets.map((t, index) => ({
       index,
       id: t.id,
       url: t.url,
       title: t.title,
-      active: t.id === this.activeId,
+      active: t.id === activeId,
       attached: this.pages.has(t.id),
+      owner: this.owners.get(t.id) || null,
     }));
   }
 
@@ -465,6 +509,7 @@ class Browser {
       throw err;
     }
     this.pages.set(targetId, page);
+    page.browser = this;
     return page;
   }
 
@@ -477,12 +522,14 @@ class Browser {
   // navigation and the page routes all go through this. The rules are:
   // exact id, then a 4+ char id prefix, then a numeric index, then a unique
   // URL/title substring.
-  async targetFor(ref, { targets, create = true } = {}) {
+  async targetFor(ref, { targets, create = true, session = 'default' } = {}) {
+    const sessionId = String(session || 'default');
     const list = (targets || (await this.listTargets())).filter((t) => t.type === 'page');
-    if (this.activeId && !list.some((t) => t.id === this.activeId)) this.activeId = null;
+    const activeId = this.activeFor(sessionId);
+    if (activeId && !list.some((t) => t.id === activeId)) this.setActive(sessionId, null);
     if (!list.length) {
       if (!create) throw new Error('no page targets are available');
-      const id = await this.newTab('about:blank', { active: true });
+      const id = await this.newTab('about:blank', { active: true, session: sessionId });
       const fresh = (await this.listTargets()).filter((t) => t.type === 'page');
       const created = fresh.find((t) => t.id === id);
       if (!created) throw new Error('created a tab but it did not appear in the target list');
@@ -491,10 +538,10 @@ class Browser {
 
     const isDefault = ref === undefined || ref === null || ref === '' || ref === 'active';
     if (isDefault) {
-      const active = list.find((t) => t.id === this.activeId);
+      const active = list.find((t) => t.id === this.activeFor(sessionId));
       const navigable = list.filter((t) => !isInternalTargetUrl(t.url));
       const target = active || navigable[0] || list[0];
-      if (!this.activeId) this.activeId = target.id;
+      if (!this.activeFor(sessionId)) this.setActive(sessionId, target.id);
       return target;
     }
 
@@ -525,13 +572,15 @@ class Browser {
     throw new Error(`tab not found: ${ref}. Available: ${available}`);
   }
 
-  async newTab(url = 'about:blank', { active = true, wait = true } = {}) {
+  async newTab(url = 'about:blank', { active = true, wait = true, session = 'default' } = {}) {
     await this.ensure();
+    const sessionId = String(session || 'default');
     const { targetId } = await this.browserCdp.send('Target.createTarget', { url });
     if (active) {
-      this.activeId = targetId;
+      this.setActive(sessionId, targetId);
       await this.browserCdp.send('Target.activateTarget', { targetId }).catch(() => {});
     }
+    this.owners.set(targetId, sessionId);
     for (let i = 0; i < 60; i++) {
       const targets = await this.listTargets();
       if (targets.some((t) => t.id === targetId)) break;
@@ -542,20 +591,24 @@ class Browser {
     return targetId;
   }
 
-  async activate(ref) {
-    const page = await this.resolve(ref);
-    this.activeId = page.id;
+  async activate(ref, { session = 'default' } = {}) {
+    const sessionId = String(session || 'default');
+    const page = await this.resolve(ref, { session: sessionId });
+    this.setActive(sessionId, page.id);
+    this.owners.set(page.id, sessionId);
     await this.browserCdp.send('Target.activateTarget', { targetId: page.id });
     await page.cdp.send('Page.bringToFront').catch(() => {});
     return { ok: true, tab: page.id };
   }
 
-  async close(ref) {
+  async close(ref, { session = 'default', force = false } = {}) {
     await this.ensure();
-    if ((ref === undefined || ref === null || ref === '' || ref === 'active') && !this.activeId) {
+    const sessionId = String(session || 'default');
+    if ((ref === undefined || ref === null || ref === '' || ref === 'active') && !this.activeFor(sessionId)) {
       throw new Error('no active tab is known; pass an explicit tab id, url substring or index');
     }
-    const target = await this.targetFor(ref, { create: false });
+    const target = await this.targetFor(ref, { create: false, session: sessionId });
+    this.assertOwner(target.id, sessionId, force);
     const id = target.id;
     const page = this.pages.get(id);
     if (page) page.dispose();
@@ -563,16 +616,21 @@ class Browser {
     try {
       await this.browserCdp.send('Target.closeTarget', { targetId: id });
     } finally {
-      if (this.activeId === id) this.activeId = null;
+      for (const entry of this.sessions.values()) {
+        if (entry.activeId === id) entry.activeId = null;
+      }
+      this.owners.delete(id);
     }
     return { ok: true, closed: id };
   }
 
-  async detach(ref) {
-    const page = await this.resolve(ref);
+  async detach(ref, { session = 'default' } = {}) {
+    const page = await this.resolve(ref, { session });
     page.dispose();
     this.pages.delete(page.id);
-    if (this.activeId === page.id) this.activeId = null;
+    for (const entry of this.sessions.values()) {
+      if (entry.activeId === page.id) entry.activeId = null;
+    }
     return { ok: true, tab: page.id };
   }
 
@@ -620,7 +678,8 @@ class Browser {
     await this.browserCdp.send('Browser.close', {}, { timeout: 3000 }).catch(() => {});
     this.browserCdp = null;
     this.pages.clear();
-    this.activeId = null;
+    for (const session of this.sessions.values()) session.activeId = null;
+    this.owners.clear();
   }
 }
 
@@ -938,13 +997,19 @@ const liveBrowser = new Browser({
 });
 
 async function resolvePage(body) {
-  if (body.live) return liveBrowser.resolve(body.tab);
-  return browser.resolve(body.tab);
+  const opts = { session: body.session };
+  if (body.live) return liveBrowser.resolve(body.tab, opts);
+  return browser.resolve(body.tab, opts);
 }
 
 // Every acting command reports what changed since the previous state. That
 // turns "ok" into something an agent can verify without another round trip.
 async function actWithChange(page, body, fn) {
+  const session = String(body.session || 'default');
+  if (page.browser) {
+    page.browser.assertOwner(page.id, session, Boolean(body.force));
+    page.browser.setActive(session, page.id);
+  }
   const before = await page.captureState();
   const result = await fn();
   await page.settle(Number.isFinite(Number(body.settle)) ? Number(body.settle) : 300);
@@ -1084,40 +1149,53 @@ const routes = {
   },
 
   '/tabs': async (body) => {
-    if (!body.live) return { ok: true, tabs: await browser.list() };
+    if (!body.live) return { ok: true, tabs: await browser.list({ session: body.session }) };
     const version = await cdpVersion(LIVE_CDP_PORT);
     if (!version) return { ok: true, connected: false, tabs: [] };
-    return { ok: true, connected: true, tabs: await liveBrowser.list({ ensure: false }) };
+    return { ok: true, connected: true, tabs: await liveBrowser.list({ ensure: false, session: body.session }) };
   },
 
   '/tabs/new': async (body) => {
     const wait = body.wait !== false;
     if (body.live) {
-      const id = await liveBrowser.newTab(body.url || 'about:blank', { active: body.active !== false, wait });
-      return { ok: true, tab: id, tabs: await liveBrowser.list() };
+      const id = await liveBrowser.newTab(body.url || 'about:blank', {
+        active: body.active !== false,
+        wait,
+        session: body.session,
+      });
+      return { ok: true, tab: id, tabs: await liveBrowser.list({ session: body.session }) };
     }
-    const id = await browser.newTab(body.url || 'about:blank', { active: body.active !== false, wait });
-    return { ok: true, tab: id, tabs: await browser.list() };
+    const id = await browser.newTab(body.url || 'about:blank', {
+      active: body.active !== false,
+      wait,
+      session: body.session,
+    });
+    return { ok: true, tab: id, tabs: await browser.list({ session: body.session }) };
   },
 
   '/tabs/activate': async (body) => {
-    if (body.live) return { ...(await liveBrowser.activate(body.tab)), tabs: await liveBrowser.list() };
-    const result = await browser.activate(body.tab);
-    return { ...result, tabs: await browser.list() };
+    if (body.live) {
+      return {
+        ...(await liveBrowser.activate(body.tab, { session: body.session })),
+        tabs: await liveBrowser.list({ session: body.session }),
+      };
+    }
+    const result = await browser.activate(body.tab, { session: body.session });
+    return { ...result, tabs: await browser.list({ session: body.session }) };
   },
 
   '/tabs/close': async (body) => {
     if (body.live) {
-      const result = await liveBrowser.close(body.tab);
-      return { ...result, tabs: await liveBrowser.list() };
+      const result = await liveBrowser.close(body.tab, { session: body.session, force: Boolean(body.force) });
+      return { ...result, tabs: await liveBrowser.list({ session: body.session }) };
     }
-    const result = await browser.close(body.tab);
-    return { ...result, tabs: await browser.list() };
+    const result = await browser.close(body.tab, { session: body.session, force: Boolean(body.force) });
+    return { ...result, tabs: await browser.list({ session: body.session }) };
   },
 
   '/tabs/detach': async (body) => {
     const target = body.live ? liveBrowser : browser;
-    return await target.detach(body.tab);
+    return await target.detach(body.tab, { session: body.session });
   },
 
   '/navigate': async (body) => {
@@ -1262,6 +1340,21 @@ const routes = {
     return { ok: true, tab: page.id, body: res.body, base64Encoded: res.base64Encoded };
   },
 
+  '/route': async (body) => {
+    const page = await resolvePage(body);
+    const action = body.action || 'list';
+    if (action === 'list') return { ok: true, tab: page.id, routes: page.routes, enabled: page.fetchEnabled };
+    if (action === 'clear') return await page.setRoutes([]);
+    if (action === 'add') {
+      const route = body.route || {};
+      if (!route.pattern) throw new Error('route add needs a pattern');
+      const next = page.routes.filter((existing) => existing.pattern !== route.pattern);
+      next.push(route);
+      return await page.setRoutes(next);
+    }
+    throw new Error(`unknown route action: ${action}`);
+  },
+
   '/cookies': async (body) => {
     const page = await resolvePage(body);
     const action = body.action || 'get';
@@ -1285,6 +1378,14 @@ const routes = {
     const page = await resolvePage(body);
     const value = await page.storage(body);
     return { ok: true, tab: page.id, value };
+  },
+
+  '/state': async (body) => {
+    const page = await resolvePage(body);
+    const action = body.action || 'save';
+    if (action === 'save') return await page.exportState();
+    if (action === 'load') return await page.importState(body.state);
+    throw new Error(`unknown state action: ${action}`);
   },
 
   '/upload': async (body) => {
