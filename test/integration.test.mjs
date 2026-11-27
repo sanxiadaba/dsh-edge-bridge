@@ -14,6 +14,7 @@ import {
   runCli,
   runCliAsync,
   runOk,
+  state,
   waitFor,
 } from './helpers.mjs';
 
@@ -49,7 +50,7 @@ after(async () => {
   if (fixture) await fixture.close();
 });
 
-test('start/status exposes the automation profile and a live Edge', { timeout: 60000 }, () => {
+test('start/status exposes the automation profile and a live Edge', { timeout: 60000 }, async () => {
   assert.equal(startData.profile, path.join(harness.temp, 'edge-profile'));
   assert.match(startData.browser, /Edg\//);
   const status = runOk(['status'], env()).json;
@@ -57,6 +58,20 @@ test('start/status exposes the automation profile and a live Edge', { timeout: 6
   assert.equal(status.health.profile, path.join(harness.temp, 'edge-profile'));
   assert.match(status.health.edge, /Edg\//);
   assert.equal(status.health.edgeConnected, true);
+  // The API is token-gated and bound to loopback; both are product promises.
+  const st = state(env());
+  const unauthorized = await fetch(`http://127.0.0.1:${st.port}/tabs`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{}',
+  });
+  assert.equal(unauthorized.status, 401);
+  const authorized = await fetch(`http://127.0.0.1:${st.port}/tabs`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-dsh-token': st.token },
+    body: '{}',
+  });
+  assert.equal(authorized.status, 200);
 });
 
 test('tabs/new returns a loaded page before the next eval', { timeout: 60000 }, () => {
@@ -120,6 +135,20 @@ test('click, type and shadow DOM interaction', { timeout: 60000 }, () => {
     evalJs(env(), "document.querySelector('my-widget').shadowRoot.getElementById('shadow-out').textContent").value,
     'shadow-clicked',
   );
+});
+
+test('press, hover and scroll drive real input', { timeout: 60000 }, () => {
+  openPage(env(), `${base()}/basic`);
+  runOk(['click', '#name'], env());
+  runOk(['type', '#name', 'abc'], env());
+  runOk(['press', 'Control+a'], env());
+  runOk(['press', 'Backspace'], env());
+  assert.equal(evalJs(env(), "document.querySelector('#name').value").value, '');
+  runOk(['hover', '#btn'], env());
+  assert.equal(evalJs(env(), "document.querySelector('#btn').dataset.hover").value, '1');
+  openPage(env(), `${base()}/tall`);
+  runOk(['scroll', '--dy', '600'], env());
+  assert.ok(evalJs(env(), 'window.scrollY').value > 0);
 });
 
 test('link click and form submission navigate correctly', { timeout: 90000 }, () => {
@@ -223,6 +252,10 @@ test('cookies and storage set/get/remove', { timeout: 60000 }, () => {
   assert.equal(runOk(['storage', '--get', 'alpha'], env()).json.value, 'beta');
   runOk(['storage', '--remove', 'alpha'], env());
   assert.notEqual(runOk(['storage', '--get', 'alpha'], env()).json.value, 'beta');
+  // The automation profile is allowed to clear cookies; live is the guarded one.
+  runOk(['cookies', '--clear'], env());
+  const afterClear = runOk(['cookies', '--url', base()], env()).json.cookies;
+  assert.ok(!afterClear.some((x) => x.name === 'fixture'));
 });
 
 test('frames and frame-scoped eval/text/wait', { timeout: 90000 }, () => {
@@ -334,6 +367,9 @@ test('bad selectors and waits fail deterministically', { timeout: 60000 }, () =>
   const click = runCli(['click', '#missing-element'], env(), { timeout: 30000 });
   assert.notEqual(click.code, 0);
   assert.match(click.stderr, /element not found/);
+  const badCount = runCli(['click', '#btn', '--count', '0'], env(), { timeout: 30000 });
+  assert.notEqual(badCount.code, 0);
+  assert.match(badCount.stderr, /count/);
   const wait = runCli(['wait', '#never', '--timeout', '600'], env(), { timeout: 30000 });
   assert.notEqual(wait.code, 0);
   assert.match(wait.stderr, /timed out/);

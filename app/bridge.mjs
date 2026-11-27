@@ -74,6 +74,12 @@ try {
 } catch {
   /* ignore */
 }
+let logBytes = 0;
+try {
+  logBytes = fs.existsSync(LOG_FILE) ? fs.statSync(LOG_FILE).size : 0;
+} catch {
+  /* ignore */
+}
 
 function log(...args) {
   const line = `[${new Date().toISOString()}] ${args
@@ -86,6 +92,16 @@ function log(...args) {
   }
   try {
     fs.appendFileSync(LOG_FILE, line + '\n');
+    logBytes += Buffer.byteLength(line) + 1;
+    if (logBytes > 5 * 1024 * 1024) {
+      try {
+        fs.unlinkSync(`${LOG_FILE}.1`);
+      } catch {
+        /* no previous file */
+      }
+      fs.renameSync(LOG_FILE, `${LOG_FILE}.1`);
+      logBytes = 0;
+    }
   } catch {
     /* ignore */
   }
@@ -922,16 +938,25 @@ function readBody(req) {
     req.setEncoding('utf8');
     let body = '';
     let size = 0;
+    let failed = false;
+    const fail = (err) => {
+      if (failed) return;
+      failed = true;
+      reject(err);
+    };
     req.on('data', (chunk) => {
+      if (failed) return;
       size += Buffer.byteLength(chunk);
-      if (size > 64 * 1024 * 1024) {
-        reject(new Error('request body too large'));
-        req.destroy();
+      if (size > 8 * 1024 * 1024) {
+        const err = new Error('request body too large (8 MB limit)');
+        err.code = 'BODY_TOO_LARGE';
+        fail(err);
         return;
       }
       body += chunk;
     });
     req.on('end', () => {
+      if (failed) return;
       if (!body) return resolve({});
       try {
         resolve(JSON.parse(body));
@@ -939,7 +964,7 @@ function readBody(req) {
         reject(new Error('invalid JSON body'));
       }
     });
-    req.on('error', reject);
+    req.on('error', (err) => fail(err));
   });
 }
 
@@ -951,6 +976,12 @@ function sendJson(res, status, payload) {
     'cache-control': 'no-store',
   });
   res.end(data);
+}
+
+function tokenMatches(header, expected) {
+  const supplied = Buffer.from(String(header || ''));
+  const wanted = Buffer.from(String(expected || ''));
+  return supplied.length === wanted.length && crypto.timingSafeEqual(supplied, wanted);
 }
 
 const routes = {
@@ -1021,10 +1052,12 @@ const routes = {
     return { ok: true, connected: true, restarted: true, profile: DAILY_PROFILE, cdpPort: LIVE_CDP_PORT, tabs };
   },
 
-  '/tabs': async (body) => ({
-    ok: true,
-    tabs: body.live ? await liveBrowser.list({ ensure: false }) : await browser.list(),
-  }),
+  '/tabs': async (body) => {
+    if (!body.live) return { ok: true, tabs: await browser.list() };
+    const version = await cdpVersion(LIVE_CDP_PORT);
+    if (!version) return { ok: true, connected: false, tabs: [] };
+    return { ok: true, connected: true, tabs: await liveBrowser.list({ ensure: false }) };
+  },
 
   '/tabs/new': async (body) => {
     const wait = body.wait !== false;
@@ -1119,7 +1152,6 @@ const routes = {
     const page = await resolvePage(body);
     if (body.live) {
       await page.cdp.send('Page.bringToFront').catch(() => {});
-      liveBrowser.activeId = page.id;
     }
     return await page.screenshot(body);
   },
@@ -1286,7 +1318,9 @@ function httpStatusFor(err) {
     if (err.code === 'NOT_CONNECTED' || err.code === 'CLOSED') return 502;
     return 502;
   }
+  if (err.code === 'BODY_TOO_LARGE') return 413;
   if (/not found/i.test(err.message)) return 404;
+  if (/ambiguous/i.test(err.message)) return 409;
   return 400;
 }
 
@@ -1296,6 +1330,15 @@ const server = http.createServer(async (req, res) => {
     url = new URL(req.url, `http://127.0.0.1:${BRIDGE_PORT}`);
   } catch {
     sendJson(res, 400, { ok: false, error: { message: 'invalid request target' } });
+    return;
+  }
+
+  // DNS rebinding: a page can resolve its own hostname to 127.0.0.1, but it
+  // cannot make the Host header look like this daemon.
+  const hostHeader = String(req.headers.host || '').toLowerCase();
+  const hostName = hostHeader.replace(/:\d+$/, '');
+  if (!['127.0.0.1', 'localhost', '[::1]'].includes(hostName)) {
+    sendJson(res, 403, { ok: false, error: { message: 'invalid Host header' } });
     return;
   }
 
@@ -1338,6 +1381,8 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (url.pathname === '/health') {
+    const edgeVersion = await cdpVersion(CDP_PORT).catch(() => null);
+    const liveVersion = await cdpVersion(LIVE_CDP_PORT).catch(() => null);
     sendJson(res, 200, {
       ok: true,
       app: 'dsh-edge-bridge',
@@ -1345,12 +1390,11 @@ const server = http.createServer(async (req, res) => {
       pid: process.pid,
       cdpPort: CDP_PORT,
       profile: PROFILE_DIR,
-      edgeConnected: Boolean(browser.browserCdp?.connected),
-      edge: browser.edgeInfo?.Browser || null,
+      edgeConnected: Boolean(edgeVersion),
+      edge: edgeVersion?.Browser || null,
       tabs: browser.pages.size,
-      extensions: ext.status(),
       live: {
-        connected: Boolean(liveBrowser.browserCdp?.connected),
+        connected: Boolean(liveVersion),
         port: LIVE_CDP_PORT,
         profile: DAILY_PROFILE,
       },
@@ -1359,7 +1403,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (url.pathname.startsWith('/ext/')) {
-    if (req.headers['x-dsh-ext-token'] !== EXT_TOKEN) {
+    if (!tokenMatches(req.headers['x-dsh-ext-token'], EXT_TOKEN)) {
       sendJson(res, 401, { ok: false, error: { message: 'invalid or missing x-dsh-ext-token' } });
       return;
     }
@@ -1395,8 +1439,13 @@ const server = http.createServer(async (req, res) => {
   }
 
   const token = stateToken;
-  if (req.headers['x-dsh-token'] !== token) {
+  if (!tokenMatches(req.headers['x-dsh-token'], token)) {
     sendJson(res, 401, { ok: false, error: { message: 'invalid or missing x-dsh-token' } });
+    return;
+  }
+
+  if (req.method !== 'POST') {
+    sendJson(res, 405, { ok: false, error: { message: 'method not allowed; use POST' } });
     return;
   }
 

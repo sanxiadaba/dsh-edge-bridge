@@ -10,7 +10,7 @@ const basic = page(
   'Basic Fixture',
   `
   <h1 id="title">Basic Fixture</h1>
-  <button id="btn" onclick="document.getElementById('out').textContent='clicked'">Click me</button>
+  <button id="btn" onmouseover="this.dataset.hover='1'" onclick="document.getElementById('out').textContent='clicked'">Click me</button>
   <div id="out">idle</div>
   <input id="name" placeholder="name">
   <input id="number" type="number" value="42">

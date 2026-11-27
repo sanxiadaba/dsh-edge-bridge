@@ -83,7 +83,13 @@ function parseArgs(argv) {
       }
     }
     if (Object.prototype.hasOwnProperty.call(flags, name)) {
-      flags[name] = Array.isArray(flags[name]) ? [...flags[name], value] : [flags[name], value];
+      // `--file` may legitimately repeat; every other scalar flag is last-wins
+      // so a typo cannot silently produce an array that breaks downstream code.
+      if (name === 'file') {
+        flags[name] = Array.isArray(flags[name]) ? [...flags[name], value] : [flags[name], value];
+      } else {
+        flags[name] = value;
+      }
     } else {
       flags[name] = value;
     }
@@ -99,12 +105,18 @@ function readState() {
   }
 }
 
+function clampTimeout(value, fallback) {
+  const n = Number(value ?? fallback);
+  if (!Number.isFinite(n)) throw new Error(`invalid timeout: ${value}`);
+  return Math.min(Math.max(1, Math.trunc(n)), 2 ** 31 - 1);
+}
+
 async function health(port) {
   try {
     const res = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(1500) });
     if (!res.ok) return null;
     const data = await res.json();
-    return data?.ok ? data : null;
+    return data?.ok && data.app === 'dsh-edge-bridge' ? data : null;
   } catch {
     return null;
   }
@@ -143,7 +155,7 @@ async function rawCall(state, pathname, body = {}, timeout = 180000) {
       'x-dsh-bridge': '1',
     },
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(timeout),
+    signal: AbortSignal.timeout(clampTimeout(timeout, 180000)),
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok || data.ok === false) {
@@ -483,7 +495,8 @@ async function main() {
     case 'shutdown': {
       const state = readState();
       if (!state?.port) {
-        process.stdout.write('bridge is not running\n');
+        if (flags.json) process.stdout.write(JSON.stringify({ ok: true, stopped: false, reason: 'not running' }) + '\n');
+        else process.stdout.write('bridge is not running\n');
         return;
       }
       const closeEdge = Boolean(flags.edge || flags.all);
@@ -497,7 +510,11 @@ async function main() {
           killAutomationEdge();
           await sleep(1200);
         }
-        process.stdout.write(data.closeEdge ? 'bridge stopped, Edge closed\n' : 'bridge stopped\n');
+        if (flags.json) {
+          process.stdout.write(JSON.stringify({ ok: true, stopped: true, closeEdge: Boolean(data.closeEdge) }) + '\n');
+        } else {
+          process.stdout.write(data.closeEdge ? 'bridge stopped, Edge closed\n' : 'bridge stopped\n');
+        }
       } catch {
         if (closeEdge) killAutomationEdge();
         if (!Number.isInteger(Number(state.pid)) || !pidIsBridge(state.pid)) {
@@ -517,7 +534,8 @@ async function main() {
     case 'status': {
       const state = readState();
       const h = state?.port ? await health(state.port) : null;
-      const data = { running: Boolean(h), state, health: h };
+      const safeState = state ? { ...state, token: state.token ? '[redacted]' : undefined } : null;
+      const data = { running: Boolean(h), state: safeState, health: h };
       emit(flags, data, (d) => {
         if (!d.running) {
           process.stdout.write('bridge: stopped\n');
@@ -749,7 +767,7 @@ async function main() {
         x: flags.x !== undefined ? Number(flags.x) : undefined,
         y: flags.y !== undefined ? Number(flags.y) : undefined,
         button: flags.button || 'left',
-        count: flags.count ? Number(flags.count) : 1,
+        count: flags.count === undefined ? 1 : Number(flags.count),
         force: Boolean(flags.force),
       }, flags);
       emit(flags, data, (d) => {
@@ -800,7 +818,7 @@ async function main() {
         x: flags.x !== undefined ? Number(flags.x) : undefined,
         y: flags.y !== undefined ? Number(flags.y) : undefined,
         deltaX: Number(flags.dx || 0),
-        deltaY: Number(flags.dy || 600),
+        deltaY: flags.dy === undefined ? 600 : Number(flags.dy),
       }, flags);
       emit(flags, data, (d) => process.stdout.write(`scrolled ${d.deltaX},${d.deltaY}\n`));
       return;
@@ -824,7 +842,10 @@ async function main() {
 
     case 'text': {
       const data = await call('/text', { tab: flags.tab, selector: pos[0] || flags.selector, frame: flags.frame }, flags);
-      emit(flags, data, (d) => process.stdout.write(d.text + '\n'));
+      emit(flags, data, (d) => {
+        process.stdout.write(d.text + '\n');
+        if (d.truncated) process.stderr.write(`warning: text truncated to ${d.returned} of ${d.length} chars\n`);
+      });
       return;
     }
 
@@ -835,15 +856,24 @@ async function main() {
         outer: !flags.inner,
         frame: flags.frame,
       }, flags);
-      emit(flags, data, (d) => process.stdout.write(d.html + '\n'));
+      emit(flags, data, (d) => {
+        process.stdout.write(d.html + '\n');
+        if (d.truncated) process.stderr.write(`warning: html truncated to ${d.returned} of ${d.length} chars\n`);
+      });
       return;
     }
 
     case 'snapshot':
     case 'snap': {
-      const data = await call('/snapshot', { tab: flags.tab }, flags);
+      const data = await call('/snapshot', {
+        tab: flags.tab,
+        maxNodes: flags['max-nodes'] !== undefined ? Number(flags['max-nodes']) : undefined,
+      }, flags);
       emit(flags, data, (d) => {
         process.stdout.write(`${d.title || ''} — ${d.url}\n${d.text}\n`);
+        if (d.truncated) {
+          process.stderr.write(`warning: snapshot truncated to ${d.nodes} of ${d.totalNodes} nodes (use --max-nodes)\n`);
+        }
       });
       return;
     }
@@ -878,7 +908,7 @@ async function main() {
           const status = e.failed ? 'ERR' : e.status || '---';
           const size = e.encodedDataLength !== undefined ? `${Math.round(e.encodedDataLength / 1024)}k` : '';
           process.stdout.write(
-            `${String(status).padEnd(4)} ${String(e.method || '').padEnd(6)} ${String(e.resourceType || '').padEnd(10)} ${size.padEnd(6)} ${clip(e.url, 150)}\n`,
+            `${String(status).padEnd(4)} ${String(e.method || '').padEnd(6)} ${String(e.resourceType || '').padEnd(10)} ${size.padEnd(6)} ${clip(e.url, 120)}  ${e.requestId}\n`,
           );
         }
         process.stdout.write(`(${d.count} requests)\n`);
@@ -1053,7 +1083,9 @@ async function main() {
     }
 
     case 'profile': {
-      const profile = path.join(DATA_DIR, 'edge-profile');
+      const st = readState();
+      const h = st?.port ? await health(st.port) : null;
+      const profile = st?.profile || h?.profile || path.join(DATA_DIR, 'edge-profile');
       emit(flags, { profile, exists: fs.existsSync(profile) }, (d) => {
         process.stdout.write(d.profile + '\n');
         if (flags.open) openPath(d.profile);

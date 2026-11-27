@@ -5,8 +5,75 @@ import path from 'node:path';
 
 const MAX_CONSOLE = 3000;
 const MAX_NETWORK = 3000;
+// A page must not be able to make the daemon hold arbitrary strings: one
+// console.log or POST body should not cost megabytes per entry.
+const MAX_ENTRY_CHARS = 8192;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const SHIFTED = {
+  1: '!',
+  2: '@',
+  3: '#',
+  4: '$',
+  5: '%',
+  6: '^',
+  7: '&',
+  8: '*',
+  9: '(',
+  0: ')',
+  '`': '~',
+  '-': '_',
+  '=': '+',
+  '[': '{',
+  ']': '}',
+  '\\': '|',
+  ';': ':',
+  "'": '"',
+  ',': '<',
+  '.': '>',
+  '/': '?',
+};
+
+function imageSize(buf) {
+  if (buf.length > 24 && buf[0] === 0x89 && buf[1] === 0x50) {
+    return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+  }
+  if (buf.length > 4 && buf[0] === 0xff && buf[1] === 0xd8) {
+    let offset = 2;
+    while (offset + 9 < buf.length) {
+      if (buf[offset] !== 0xff) {
+        offset += 1;
+        continue;
+      }
+      const marker = buf[offset + 1];
+      const length = buf.readUInt16BE(offset + 2);
+      if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+        return { width: buf.readUInt16BE(offset + 7), height: buf.readUInt16BE(offset + 5) };
+      }
+      offset += 2 + length;
+    }
+  }
+  return null;
+}
+
+function clampText(value, max = MAX_ENTRY_CHARS) {
+  const text = String(value ?? '');
+  if (text.length <= max) return { text, truncated: false, total: text.length };
+  let end = max;
+  const code = text.charCodeAt(end - 1);
+  if (code >= 0xd800 && code <= 0xdbff) end -= 1; // do not split a surrogate pair
+  return { text: text.slice(0, end), truncated: true, total: text.length };
+}
+
+function truncateText(value, max) {
+  const text = String(value ?? '');
+  if (text.length <= max) return { text, total: text.length, returned: text.length, truncated: false };
+  let end = max;
+  const code = text.charCodeAt(end - 1);
+  if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+  return { text: text.slice(0, end), total: text.length, returned: end, truncated: true };
+}
 
 const SPECIAL_KEYS = {
   Enter: { key: 'Enter', code: 'Enter', vk: 13, text: '\r' },
@@ -127,8 +194,9 @@ function normalizeKey(name, modifiers) {
   const code = letter ? `Key${char.toUpperCase()}` : digit ? `Digit${char}` : PUNCT_CODE[char] || '';
   const vk = letter ? char.toUpperCase().charCodeAt(0) : digit ? char.charCodeAt(0) : 0;
   const hasCommandModifier = Boolean(modifiers & (1 | 2 | 4));
-  const text = hasCommandModifier ? undefined : key;
-  return { key, code, vk, text };
+  const shifted = shift ? SHIFTED[char] : undefined;
+  const text = hasCommandModifier ? undefined : shifted ?? key;
+  return { key: shifted ?? key, code, vk, text };
 }
 
 export class PageSession {
@@ -146,6 +214,7 @@ export class PageSession {
     this.dialogPolicy = 'dismiss';
     this.downloads = [];
     this.deviceMetrics = null;
+    this.userAgentOverride = null;
     this.frameContexts = new Map();
     this.connected = true;
     this.enabled = false;
@@ -165,8 +234,8 @@ export class PageSession {
       this.cdp.send('DOM.enable'),
       this.cdp.send('Accessibility.enable'),
       this.cdp.send('Network.enable', {
-        maxTotalBufferSize: 100 * 1024 * 1024,
-        maxResourceBufferSize: 50 * 1024 * 1024,
+        maxTotalBufferSize: 8 * 1024 * 1024,
+        maxResourceBufferSize: 4 * 1024 * 1024,
       }),
     ]);
     await this.cdp.send('Page.setLifecycleEventsEnabled', { enabled: true }).catch(() => {});
@@ -176,7 +245,7 @@ export class PageSession {
   #onEvent(method, params) {
     switch (method) {
       case 'Runtime.consoleAPICalled': {
-        const text = (params.args || []).map(formatRemoteObject).join(' ');
+        const text = clampText((params.args || []).map(formatRemoteObject).join(' ')).text;
         this.console.push({
           at: Date.now(),
           level: params.type,
@@ -216,7 +285,7 @@ export class PageSession {
         entry.resourceType = params.type;
         entry.at = Date.now();
         entry.requestHeaders = req.headers;
-        entry.postData = req.postData;
+        entry.postData = clampText(req.postData).text;
         if (params.redirectResponse) entry.redirects += 1;
         this.network.set(params.requestId, entry);
         if (this.network.size > MAX_NETWORK) {
@@ -276,6 +345,7 @@ export class PageSession {
           url: params.url,
         };
         this.dialogs.push(dialog);
+        if (this.dialogs.length > 200) this.dialogs.shift();
         this.pendingDialog = dialog;
         const policy = this.dialogPolicy;
         // A beforeunload dialog must be accepted or every navigation is cancelled.
@@ -563,6 +633,7 @@ export class PageSession {
       y = info.y;
     }
     if (typeof x !== 'number' || typeof y !== 'number') throw new Error('click needs a selector or x/y coordinates');
+    if (!Number.isInteger(count) || count < 1) throw new Error('click count must be an integer >= 1');
     try {
       await this.cdp.send(
         'Input.dispatchMouseEvent',
@@ -652,7 +723,8 @@ export class PageSession {
       parts.shift();
     }
     if (!parts.length) throw new Error(`invalid key combo: ${combo}`);
-    const def = normalizeKey(parts.join('+'), modifiers);
+    if (parts.length !== 1) throw new Error(`invalid key combo: ${combo} (use one key plus modifiers)`);
+    const def = normalizeKey(parts[0], modifiers);
     const base = {
       modifiers,
       key: def.key,
@@ -707,8 +779,10 @@ export class PageSession {
           if (ok) return { ok: true, tab: this.id, selector, elapsed: timeout - (deadline - Date.now()) };
         } else if (fn) {
           const trimmed = fn.trim();
-          const callable = trimmed.includes('=>') || trimmed.startsWith('function') || trimmed.startsWith('async');
-          const expr = callable ? `Boolean((${trimmed})())` : `Boolean(${trimmed})`;
+          // Evaluate the expression once; if it yields a function, call it.
+          // Guessing from "=>" made expressions containing that string run as
+          // an IIFE and fail forever.
+          const expr = `(() => { const v = (${trimmed}); return typeof v === 'function' ? Boolean(v()) : Boolean(v); })()`;
           const ok = await this.evaluate(expr, { awaitPromise: true, timeout: 5000, frame });
           if (ok) return { ok: true, tab: this.id, fn, elapsed: timeout - (deadline - Date.now()) };
         } else {
@@ -738,7 +812,9 @@ export class PageSession {
       const fullHeight = Math.ceil(size.height);
 
       if (fullHeight <= vp.height + 1) {
-        res = await this.cdp.send('Page.captureScreenshot', { format, fromSurface: true }, { timeout: 20000 });
+        const params = { format, fromSurface: true };
+        if (quality !== undefined && format === 'jpeg') params.quality = quality;
+        res = await this.cdp.send('Page.captureScreenshot', params, { timeout: 20000 });
         width = vp.width;
         height = vp.height;
       } else {
@@ -752,7 +828,9 @@ export class PageSession {
         });
         await sleep(200);
         try {
-          res = await this.cdp.send('Page.captureScreenshot', { format, fromSurface: true }, { timeout: 20000 });
+          const params = { format, fromSurface: true };
+          if (quality !== undefined && format === 'jpeg') params.quality = quality;
+          res = await this.cdp.send('Page.captureScreenshot', params, { timeout: 20000 });
           height = targetHeight;
         } finally {
           // Restore the caller's emulation override, not just the window viewport.
@@ -791,6 +869,7 @@ export class PageSession {
           return { x: r.left + scrollX, y: r.top + scrollY, width: r.width, height: r.height };
         })()`);
         if (!rect) throw new Error(`element not found: ${selector}`);
+        if (rect.width <= 0 || rect.height <= 0) throw new Error(`element has zero size: ${selector}`);
         clip = { x: rect.x, y: rect.y, width: rect.width, height: rect.height, scale: 1 };
         width = Math.ceil(rect.width);
         height = Math.ceil(rect.height);
@@ -809,9 +888,7 @@ export class PageSession {
           scale: 1,
         };
         if (clip.width <= 0 || clip.height <= 0) {
-          clip = undefined;
-          width = undefined;
-          height = undefined;
+          throw new Error(`screenshot clip has zero size (${clip.width}x${clip.height})`);
         }
       }
 
@@ -824,7 +901,9 @@ export class PageSession {
       } catch (err) {
         if (err.code !== 'TIMEOUT') throw err;
         // Edge occasionally hangs on clipped captures; a viewport capture still succeeds.
-        res = await this.cdp.send('Page.captureScreenshot', { format, fromSurface: true }, { timeout: 20000 });
+        const fallback = { format, fromSurface: true };
+        if (quality !== undefined && format === 'jpeg') fallback.quality = quality;
+        res = await this.cdp.send('Page.captureScreenshot', fallback, { timeout: 20000 });
         warning = 'clipped screenshot timed out; captured the visible viewport instead';
         width = undefined;
         height = undefined;
@@ -832,6 +911,7 @@ export class PageSession {
     }
 
     const buf = Buffer.from(res.data, 'base64');
+    const pixels = imageSize(buf);
     let outPath = file;
     if (!outPath && this.defaultScreenshotPath) {
       outPath = this.defaultScreenshotPath();
@@ -846,8 +926,10 @@ export class PageSession {
       tab: this.id,
       path: outPath,
       bytes: buf.length,
-      width,
-      height,
+      width: pixels?.width ?? width,
+      height: pixels?.height ?? height,
+      cssWidth: width,
+      cssHeight: height,
       url: this.url,
       title: this.title,
       ...(warning ? { warning } : {}),
@@ -860,7 +942,15 @@ export class PageSession {
       : 'document.documentElement.outerHTML';
     const html = await this.evaluate(expr, { awaitPromise: false, frame });
     if (html == null) throw new Error(`element not found: ${selector}`);
-    return { ok: true, tab: this.id, html: String(html).slice(0, 500000), length: String(html).length };
+    const cut = truncateText(html, 500000);
+    return {
+      ok: true,
+      tab: this.id,
+      html: cut.text,
+      length: cut.total,
+      returned: cut.returned,
+      truncated: cut.truncated,
+    };
   }
 
   async getText({ selector, frame } = {}) {
@@ -869,19 +959,27 @@ export class PageSession {
       : `(document.body ? document.body.innerText : '')`;
     const text = await this.evaluate(expr, { awaitPromise: false, frame });
     if (text == null) throw new Error(`element not found: ${selector}`);
-    return { ok: true, tab: this.id, text: String(text).slice(0, 300000), length: String(text).length };
+    const cut = truncateText(text, 300000);
+    return {
+      ok: true,
+      tab: this.id,
+      text: cut.text,
+      length: cut.total,
+      returned: cut.returned,
+      truncated: cut.truncated,
+    };
   }
 
-  async snapshot({ maxNodes = 1200 } = {}) {
+  async snapshot({ maxNodes = 4000 } = {}) {
     this.assertNoDialog();
     const res = await this.cdp.send('Accessibility.getFullAXTree', {}, { timeout: 60000 });
     const nodes = res.nodes || [];
     const byId = new Map(nodes.map((n) => [n.nodeId, n]));
     const seen = new Set();
     const lines = [];
+    let total = 0;
     const containerRoles = new Set(['button', 'link', 'heading', 'textbox', 'listitem', 'cell', 'tab', 'option']);
     for (const n of nodes) {
-      if (lines.length >= maxNodes) break;
       if (n.ignored) continue;
       const role = n.role?.value;
       if (!role || role === 'none' || role === 'InlineTextBox') continue;
@@ -902,7 +1000,8 @@ export class PageSession {
       }`;
       if (seen.has(line)) continue;
       seen.add(line);
-      lines.push(line);
+      total += 1;
+      if (lines.length < maxNodes) lines.push(line);
     }
     return {
       ok: true,
@@ -911,17 +1010,26 @@ export class PageSession {
       title: this.title,
       text: lines.join('\n'),
       nodes: lines.length,
+      totalNodes: total,
+      maxNodes,
+      truncated: total > lines.length,
     };
   }
 
   async getCookies(urls) {
-    const res = await this.cdp.send('Network.getCookies', { urls: urls && urls.length ? urls : [this.url] });
+    let list = urls;
+    if (typeof list === 'string') list = [list];
+    if (list !== undefined && !Array.isArray(list)) throw new Error('cookies urls must be an array of URLs');
+    const res = await this.cdp.send('Network.getCookies', { urls: list && list.length ? list : [this.url] });
     return { ok: true, tab: this.id, cookies: res.cookies || [] };
   }
 
   async setCookie(cookie) {
     const res = await this.cdp.send('Network.setCookie', cookie);
-    return { ok: Boolean(res.success), tab: this.id, cookie };
+    if (!res.success) {
+      throw new Error(`cookie was rejected: ${cookie.name}${cookie.domain ? ` @ ${cookie.domain}` : ''}`);
+    }
+    return { ok: true, tab: this.id, cookie };
   }
 
   async clearCookies() {
@@ -930,6 +1038,7 @@ export class PageSession {
   }
 
   async storage({ area = 'local', action = 'get', key, value } = {}) {
+    if (!['local', 'session'].includes(area)) throw new Error(`unknown storage area: ${area} (use local or session)`);
     const store = area === 'session' ? 'sessionStorage' : 'localStorage';
     if (action === 'get') {
       return this.evaluate(`(() => {
@@ -959,13 +1068,14 @@ export class PageSession {
   }
 
   async upload({ selector, files } = {}) {
+    this.assertNoDialog();
     if (!selector) throw new Error('upload needs a selector');
     if (!files || !files.length) throw new Error('upload needs at least one file');
     const resolved = files.map((f) => path.resolve(f));
     for (const f of resolved) {
       if (!fs.existsSync(f)) throw new Error(`file not found: ${f}`);
     }
-    const { root } = await this.cdp.send('DOM.getDocument', { depth: -1, pierce: true });
+    const { root } = await this.cdp.send('DOM.getDocument', { depth: 0 });
     const { nodeId } = await this.cdp.send('DOM.querySelector', { nodeId: root.nodeId, selector });
     if (!nodeId) throw new Error(`file input not found: ${selector}`);
     await this.cdp.send('DOM.setFileInputFiles', { files: resolved, nodeId });
@@ -973,6 +1083,7 @@ export class PageSession {
   }
 
   async pdf({ file, landscape = false, printBackground = true } = {}) {
+    this.assertNoDialog();
     const res = await this.cdp.send(
       'Page.printToPDF',
       { printBackground, landscape, preferCSSPageSize: true },
@@ -1000,6 +1111,10 @@ export class PageSession {
     if (reset) {
       await this.cdp.send('Emulation.clearDeviceMetricsOverride').catch(() => {});
       this.deviceMetrics = null;
+      if (this.userAgentOverride) {
+        await this.cdp.send('Emulation.setUserAgentOverride', { userAgent: '' }).catch(() => {});
+        this.userAgentOverride = null;
+      }
       await this.cdp.send('Network.emulateNetworkConditions', {
         offline: false,
         latency: 0,
@@ -1016,11 +1131,15 @@ export class PageSession {
         uploadThroughput: uploadKbps === undefined ? -1 : (uploadKbps * 1024) / 8,
       });
     }
-    if (width && height) {
+    if ((width === undefined) !== (height === undefined)) {
+      throw new Error('emulate needs both width and height, or neither');
+    }
+    if (width !== undefined && height !== undefined) {
       this.deviceMetrics = { width, height, deviceScaleFactor: deviceScaleFactor ?? 1, mobile: Boolean(mobile) };
       await this.cdp.send('Emulation.setDeviceMetricsOverride', this.deviceMetrics);
     }
     if (userAgent) {
+      this.userAgentOverride = userAgent;
       await this.cdp.send('Emulation.setUserAgentOverride', { userAgent });
     }
     return { ok: true, tab: this.id };
