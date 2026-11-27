@@ -111,7 +111,10 @@ test('tabs list/activate/close work', { timeout: 60000 }, () => {
   assert.equal(active.active, true);
   assert.equal(runOk(['tabs'], env()).json.tabs.find((t) => t.id === other.tab)?.active, false);
   if (!headless) {
-    // The bridge's own flag is not evidence: ask the page whether it is visible.
+    // A minimized/background Edge window reports hidden even for the active
+    // tab; restore the window, then ask the page.
+    runOk(['window', '--normal'], env());
+    runOk(['activate', created.tab], env());
     const visibility = evalJs(env(), 'document.visibilityState', ['--tab', created.tab]).value;
     assert.equal(visibility, 'visible');
   }
