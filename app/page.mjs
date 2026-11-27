@@ -395,6 +395,34 @@ export class PageSession {
     throw new Error(`navigation did not reach readyState=complete in ${timeout}ms${lastError ? ` (${lastError.message})` : ''}`);
   }
 
+  // A freshly created target starts on about:blank and only later commits the
+  // requested URL. Polling readyState on that initial document returns
+  // "complete" immediately, so wait for the commit itself instead.
+  async waitForDocument({ url, timeout = 20000 } = {}) {
+    const deadline = Date.now() + timeout;
+    const blankTarget = !url || url === 'about:blank';
+    let last = null;
+    while (Date.now() < deadline) {
+      try {
+        const info = await this.evaluate('({ href: location.href, ready: document.readyState })', {
+          awaitPromise: false,
+          timeout: 5000,
+        });
+        last = info;
+        const hrefOk = blankTarget ? String(info.href || '').startsWith('about:blank') : info.href !== 'about:blank';
+        if (hrefOk && info.ready === 'complete') {
+          await sleep(80);
+          return true;
+        }
+      } catch (err) {
+        last = err;
+      }
+      await sleep(100);
+    }
+    const detail = last instanceof Error ? last.message : last ? `${last.href} ${last.ready}` : 'unavailable';
+    throw new Error(`new tab did not finish loading ${url || 'about:blank'} in ${timeout}ms (${detail})`);
+  }
+
   async documentInfo() {
     return this.evaluate(
       `({ href: location.href, ready: document.readyState, origin: performance.timeOrigin })`,

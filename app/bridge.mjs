@@ -346,7 +346,39 @@ class Browser {
     try {
       return await fetchJson(`${this.cdpOrigin}/json/list`, 5000);
     } catch (err) {
-      throw new Error(`cannot list Edge targets: ${err.message}`);
+      if (!ensure) throw new Error(`cannot list Edge targets: ${err.message}`);
+      // The browser socket can look alive for a moment after Edge is killed.
+      // Treat a failed target listing as proof of death and reconnect once.
+      log(`target listing failed (${err.message}); reconnecting to Edge`);
+      this.reset();
+      await this.ensure();
+      try {
+        return await fetchJson(`${this.cdpOrigin}/json/list`, 5000);
+      } catch (err2) {
+        throw new Error(`cannot list Edge targets: ${err2.message}`);
+      }
+    }
+  }
+
+  reset() {
+    const cdp = this.browserCdp;
+    this.browserCdp = null;
+    this.edgeInfo = null;
+    this.ensurePromise = null;
+    for (const page of this.pages.values()) {
+      try {
+        page.dispose();
+      } catch {
+        /* ignore */
+      }
+    }
+    this.pages.clear();
+    this.attachPromises.clear();
+    this.activeId = null;
+    try {
+      cdp?.close();
+    } catch {
+      /* ignore */
     }
   }
 
@@ -446,14 +478,15 @@ class Browser {
       await sleep(100);
     }
     const page = await this.attach(targetId);
-    if (wait) await page.waitForLoad(20000).catch(() => {});
+    if (wait) await page.waitForDocument({ url, timeout: 20000 });
     return targetId;
   }
 
   async activate(ref) {
     const page = await this.resolve(ref);
     this.activeId = page.id;
-    await this.browserCdp.send('Target.activateTarget', { targetId: page.id }).catch(() => {});
+    await this.browserCdp.send('Target.activateTarget', { targetId: page.id });
+    await page.cdp.send('Page.bringToFront').catch(() => {});
     return { ok: true, tab: page.id };
   }
 
@@ -1229,7 +1262,13 @@ function httpStatusFor(err) {
 }
 
 const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url, `http://127.0.0.1:${BRIDGE_PORT}`);
+  let url;
+  try {
+    url = new URL(req.url, `http://127.0.0.1:${BRIDGE_PORT}`);
+  } catch {
+    sendJson(res, 400, { ok: false, error: { message: 'invalid request target' } });
+    return;
+  }
 
   if (url.pathname === '/ext-update.xml') {
     let version = '1.3.0';
@@ -1413,3 +1452,7 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
     setTimeout(() => process.exit(0), 1000);
   });
 }
+
+process.on('unhandledRejection', (err) => {
+  log('unhandled rejection', err?.stack || err?.message || String(err));
+});
