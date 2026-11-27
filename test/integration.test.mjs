@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import test, { after, before } from 'node:test';
 
@@ -55,7 +56,7 @@ test('start/status exposes the automation profile and a live Edge', { timeout: 6
   assert.match(startData.browser, /Edg\//);
   const status = runOk(['status'], env()).json;
   assert.equal(status.running, true);
-  assert.equal(status.health.profile, path.join(harness.temp, 'edge-profile'));
+  assert.equal(status.state.profile, path.join(harness.temp, 'edge-profile'));
   assert.match(status.health.edge, /Edg\//);
   assert.equal(status.health.edgeConnected, true);
   // The API is token-gated and bound to loopback; both are product promises.
@@ -72,6 +73,23 @@ test('start/status exposes the automation profile and a live Edge', { timeout: 6
     body: '{}',
   });
   assert.equal(authorized.status, 200);
+  const health = await (await fetch(`http://127.0.0.1:${st.port}/health`)).json();
+  assert.equal(health.ok, true);
+  assert.equal(health.profile, undefined, 'unauthenticated health does not leak the profile path');
+});
+
+test('malformed request targets do not kill the daemon', { timeout: 60000 }, async () => {
+  const st = state(env());
+  await new Promise((resolve) => {
+    const socket = net.connect(st.port, '127.0.0.1', () => {
+      socket.write('GET //[ HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n');
+    });
+    socket.on('data', () => {});
+    socket.on('close', resolve);
+    socket.on('error', resolve);
+  });
+  const health = await fetch(`http://127.0.0.1:${st.port}/health`);
+  assert.equal(health.status, 200, 'bridge is still alive after the malformed target');
 });
 
 test('tabs/new returns a loaded page before the next eval', { timeout: 60000 }, () => {

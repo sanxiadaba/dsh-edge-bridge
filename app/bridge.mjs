@@ -742,6 +742,21 @@ function tokenMatches(header, expected) {
   return supplied.length === wanted.length && crypto.timingSafeEqual(supplied, wanted);
 }
 
+function hardenAcl(file) {
+  if (process.platform !== 'win32') return;
+  try {
+    const user = process.env.USERNAME;
+    if (!user) return;
+    execFileSync('icacls', [file, '/inheritance:r', '/grant:r', `${user}:F`], {
+      stdio: 'ignore',
+      windowsHide: true,
+      timeout: 5000,
+    });
+  } catch {
+    /* ACL tightening is best-effort; the file already lives under the user profile */
+  }
+}
+
 const routes = {
   '/ensure': async (body) => {
     const version = await browser.ensure({ headless: body.headless });
@@ -1150,14 +1165,12 @@ const server = http.createServer(async (req, res) => {
       version: VERSION,
       pid: process.pid,
       cdpPort: CDP_PORT,
-      profile: PROFILE_DIR,
       edgeConnected: Boolean(edgeVersion),
       edge: edgeVersion?.Browser || null,
       tabs: browser.pages.size,
       live: {
         connected: Boolean(liveVersion),
         port: LIVE_CDP_PORT,
-        profile: DAILY_PROFILE,
       },
     });
     return;
@@ -1251,6 +1264,7 @@ server.listen(BRIDGE_PORT, '127.0.0.1', () => {
     startedAt: new Date().toISOString(),
   };
   fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2));
+  hardenAcl(STATE_FILE);
   log(`bridge listening on http://127.0.0.1:${BRIDGE_PORT} (cdp ${CDP_PORT}, profile ${PROFILE_DIR})`);
 });
 

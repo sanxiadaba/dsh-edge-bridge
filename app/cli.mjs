@@ -265,10 +265,11 @@ LIFECYCLE
   stop [--edge|--all]            Stop the bridge; --edge also closes Edge
   status                         Show bridge, Edge and tab state
   profile [--open]               Print the automation profile path
-  tabs                           List tabs (index, id, title, url)
+  tabs                           List tabs (index, id, title, url, owner)
   new <url>                      Open a new tab
-  close [tab]                    Close a tab
-  activate <tab>                 Focus a tab
+  close [tab] [--force]          Close a tab (--force overrides a session lease)
+  activate <tab>                 Select a tab for this session
+  detach <tab>                   Detach CDP without closing the tab
 
 LIVE — your daily Edge profile, full CDP (no extension)
   live ensure                    Ensure daily Edge is running with CDP; restart if needed
@@ -293,18 +294,21 @@ PAGE
                                  --frame <id|url> evaluates inside an iframe
   text [selector]                Visible text of the page or element
   html [selector]                HTML of the page or element
-  snapshot                       Accessibility tree of the page
+  snapshot [--depth n] [--max-nodes n] [--boxes] [--find s]
+                                 Accessibility tree with [uid=eN] refs
   shot [path] [--full] [--format png|jpeg] [--quality n] [--selector sel]
                                  Screenshot (default: ~/.dsh/browser/screenshots)
   pdf [path]                     Save the page as PDF
   devtools [tab] [--open]        URL of the DevTools frontend for a tab
 
 INPUT
-  click <selector>               Real mouse click (also --x/--y)
-  type <selector> <text>         Focus and type (--clear, --submit, --delay)
+  click <selector> | --uid eN [--force] [--include-snapshot]
+                                 Real mouse click (also --x/--y)
+  type <selector> <text> | --uid eN <text>
+                                 Focus and type (--clear, --submit, --delay)
   press <keys>                   Key combo, e.g. "Control+a", "Enter", "Shift+Tab"
-  hover <selector>               Move the mouse to an element
-  scroll [--dy 600]              Wheel scroll (also --selector)
+  hover <selector> | --uid eN    Move the mouse to an element
+  scroll [--dy 600]              Wheel scroll (also --selector/--uid)
   wait <selector> | --fn <js>    Wait until an element or predicate is truthy
   upload <selector> <file...>    Set files on a file input
 
@@ -312,6 +316,8 @@ DEBUG
   console [--clear] [--level]    Captured console/exception/log entries
   net [--clear] [--filter]       Captured network requests
   body <requestId>               Response body of a captured request
+  route add|list|clear           Fulfill or abort matching requests (glob)
+  state save|load <file>         Cookies + localStorage for the current origin
   cdp <Method> [json]            Raw CDP command (--tab browser for browser domain)
   cookies [--clear|--set name=value] [--domain d] [--url u] [--force]
                                  --force is required to clear daily cookies
@@ -322,18 +328,25 @@ DEBUG
   downloads                      List downloads
 
 COMMON FLAGS
-  --tab <id|url-substring|index|active>      Target tab
-  --frame <id|url-substring>                 iframe for eval/text/html/wait
-  --json                                     Machine-readable output
-  --timeout <ms>                             Request timeout
+  --tab <id|8-char-id|url-substring|index|active>  Target tab
+  --uid <eN>                                   Element ref from snapshot
+  --session <id>                               Session for tab routing and leases
+  --frame <id|url-substring>                   iframe for eval/text/html/wait
+  --json                                       Machine-readable output
+  --timeout <ms>                               Request timeout
+  --force                                      Override actionability or a tab lease
+
+MCP
+  dshedge-mcp                   MCP stdio server (12 browser tools)
 
 EXAMPLES
   dshedge start https://example.com
+  dshedge snapshot --boxes
+  dshedge click --uid e3
+  dshedge type --uid e5 "hello" --clear
   dshedge eval "document.title"
-  dshedge click "text=Sign in"
-  dshedge type "#email" "me@example.com" --clear
-  dshedge shot C:\\temp\\page.png --full
-  dshedge console --clear
+  dshedge route add "*api/*" --status 200 --body '{"ok":true}'
+  dshedge state save C:\\temp\\auth.json
   dshedge cdp Runtime.evaluate '{"expression":"1+1"}' --tab browser
 `;
 
@@ -429,7 +442,7 @@ async function main() {
           `bridge: running pid=${d.health.pid} http=127.0.0.1:${d.state.port} cdp=127.0.0.1:${d.health.cdpPort}\n`,
         );
         process.stdout.write(`automation edge: ${d.health.edge || 'not connected'}\n`);
-        process.stdout.write(`automation profile: ${d.health.profile}\n`);
+        process.stdout.write(`automation profile: ${d.state?.profile || d.health.profile || path.join(DATA_DIR, 'edge-profile')}\n`);
         process.stdout.write(`automation tabs: ${d.health.tabs}\n`);
         const live = d.health.live;
         if (live) {

@@ -25,6 +25,8 @@ jobs:
           }
           if (-not (Test-Path $edge)) { throw 'Microsoft Edge is not installed on this runner' }
           "DSH_EDGE_PATH=$edge" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Syntax check
+        run: npm run check
       - name: Integration tests (headless)
         env:
           DSH_TEST_HEADLESS: '1'
