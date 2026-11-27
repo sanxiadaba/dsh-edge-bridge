@@ -17,23 +17,11 @@ if (Test-Path $statePath) {
     $state = Get-Content $statePath -Raw | ConvertFrom-Json
     $headers = @{ 'content-type' = 'application/json'; 'x-dsh-token' = $state.token }
     Invoke-RestMethod -Uri "http://127.0.0.1:$($state.port)/shutdown" -Method Post -Headers $headers -Body '{"closeEdge":false}' -TimeoutSec 3 | Out-Null
-    for ($i = 0; $i -lt 30; $i++) {
-      try {
-        Invoke-WebRequest -Uri "http://127.0.0.1:$($state.port)/health" -UseBasicParsing -TimeoutSec 1 | Out-Null
-        Start-Sleep -Milliseconds 200
-      } catch { break }
-    }
-    if ($state.pid) {
-      $alive = Get-Process -Id $state.pid -ErrorAction SilentlyContinue
-      if ($alive) { Stop-Process -Id $state.pid -Force -ErrorAction SilentlyContinue }
-    }
   } catch { }
 }
 
 Remove-Item (Join-Path $npmBin 'dshedge.cmd') -Force -ErrorAction SilentlyContinue
 Remove-Item (Join-Path $npmBin 'dshedge.ps1') -Force -ErrorAction SilentlyContinue
-Remove-Item (Join-Path $npmBin 'dshedge-mcp.cmd') -Force -ErrorAction SilentlyContinue
-Remove-Item (Join-Path $npmBin 'dshedge-mcp.ps1') -Force -ErrorAction SilentlyContinue
 
 foreach ($path in @($app, $skill)) {
   if (-not (Test-Path -LiteralPath $path)) { continue }

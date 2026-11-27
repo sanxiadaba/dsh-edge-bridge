@@ -45,10 +45,6 @@ function Install-Tree([string]$Source, [string]$Dest) {
 # installed bridge always runs the code and reads the docs from the repository.
 Install-Tree (Join-Path $repo 'app') $app
 Install-Tree (Join-Path $repo 'skill') $skill
-if ($Copy) {
-  # version.mjs reads ../package.json; a copied runtime needs it too.
-  Copy-Item (Join-Path $repo 'package.json') (Split-Path $app) -Force
-}
 
 $cli = Join-Path $app 'cli.mjs'
 $cmd = @"
@@ -56,27 +52,13 @@ $cmd = @"
 "$node" "$cli" %*
 exit /b %ERRORLEVEL%
 "@
-Set-Content -Path (Join-Path $npmBin 'dshedge.cmd') -Value $cmd -Encoding OEM
+Set-Content -Path (Join-Path $npmBin 'dshedge.cmd') -Value $cmd -Encoding ASCII
 
 $ps1 = @"
 & "$node" "$cli" @args
 exit `$LASTEXITCODE
 "@
 Set-Content -Path (Join-Path $npmBin 'dshedge.ps1') -Value $ps1 -Encoding UTF8
-
-$mcp = Join-Path $app 'mcp.mjs'
-$mcpCmd = @"
-@echo off
-"$node" "$mcp" %*
-exit /b %ERRORLEVEL%
-"@
-Set-Content -Path (Join-Path $npmBin 'dshedge-mcp.cmd') -Value $mcpCmd -Encoding OEM
-
-$mcpPs1 = @"
-& "$node" "$mcp" @args
-exit `$LASTEXITCODE
-"@
-Set-Content -Path (Join-Path $npmBin 'dshedge-mcp.ps1') -Value $mcpPs1 -Encoding UTF8
 
 $mode = if ($Copy) { 'copied' } else { 'linked to this checkout' }
 Write-Host ''

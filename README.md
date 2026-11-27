@@ -1,51 +1,35 @@
 # DSH Edge Bridge
 
-Drive **your real Microsoft Edge** — the one with your logins, cookies and extensions — from a local agent. One zero-dependency Node daemon owns the browser; a CLI, a JSON HTTP API and an MCP server are thin clients over it.
+A zero-dependency Node.js bridge that lets DSH (or any local agent) drive Microsoft
+Edge over the Chrome DevTools Protocol. It supports two isolated profiles:
 
-```
-agent / MCP client / shell
-        │  MCP stdio, or HTTP/CLI
-        ▼
-   dshedge bridge (127.0.0.1:9333, token)
-        ├── automation Edge  127.0.0.1:9334  ~/.dsh/browser/edge-profile
-        └── daily Edge       127.0.0.1:9449  ~/.dsh/browser/edge-daily
-```
+- **daily** — the browser the user actually browses in, exposed on CDP port `9449`
+- **automation** — a separate profile for scripted jobs, exposed on CDP port `9334`
 
-## Why this exists
+The bridge owns the CDP connection, tab lifecycle, console/network buffers,
+screenshots, input, cookies/storage and a raw CDP passthrough. The CLI is a thin
+client over a local, token-authenticated HTTP API.
 
-Most browser tools for agents launch a fresh browser you then have to log into again. This one attaches to a persistent Edge profile instead, keeps it alive across CLI calls and agent restarts, and keeps the automation profile separate from the browser you actually use.
+## Features
 
-Version 2 adds the layer the agent-facing tools converged on:
-
-- **Snapshots with refs.** `snapshot` returns an accessibility tree where every DOM-backed node has an opaque `uid` (`e12`). `click`/`type`/`hover` accept that uid. Refs expire on navigation and fail with a `STALE_REF` error instead of clicking the wrong node.
-- **Actionability before input.** visible → stable for two frames → hit-tested at the click point → enabled/editable. Editable means a text input/textarea/contenteditable, not a checkbox, file input, select or readonly field. `--force` is the explicit override.
-- **Truthful results.** Every acting command returns `changed` (`url`, `title`, `generation`, `dialog`) after a short settle, not just `ok:true`.
-- **Sessions and tab leases.** Two agents can share one browser; each session has its own selected tab, and a tab is owned by the session that created or first drove it.
-- **MCP.** `dshedge-mcp` exposes the same surface as Model Context Protocol tools over stdio.
-- **Network routes and storage state.** Fulfill/abort matching requests, and save/load cookies + localStorage for a login you want to reproduce.
-
-## How it compares
-
-Approximate figures as of 2026-11-27; see each project for current numbers.
-
-| | This bridge | [chrome-devtools-mcp](https://github.com/ChromeDevTools/chrome-devtools-mcp) | [playwright-mcp](https://github.com/microsoft/playwright-mcp) | [browser-use](https://github.com/browser-use/browser-use) |
-| --- | --- | --- | --- | --- |
-| Browser | Edge, including the user's daily profile | Chrome only (Edge requests declined) | Chromium/Firefox/WebKit via Playwright | Chromium, local or cloud |
-| Runtime | zero npm dependencies, Node 22+ | Node + Puppeteer | Node + Playwright | Python + Playwright |
-| Agent interface | MCP stdio, CLI, HTTP JSON | MCP | MCP | Python REPL + MCP |
-| Snapshot refs | yes (`uid`) | yes (`uid`) | yes (`ref`) | yes (`backendNodeId`) |
-| Per-session tab routing | yes | yes (`pageId`) | isolated contexts | one browser per agent |
-| Network mocking | route/fulfill/abort | opt-in | opt-in | limited |
-| Storage state | cookies + localStorage (current origin) | storage tools | full storage state | profile-based |
-| Install | clone + one PowerShell script | npx | npx | pip |
-
-The niche is deliberate: Windows + Edge + the user's already-signed-in profile, with no browser download and no runtime dependencies.
+- Zero npm dependencies (Node 22+ built-in `fetch` and `WebSocket`)
+- Persistent, visible Edge instance; survives CLI invocations and DSH restarts
+- Two profile backends: daily browser and automation profile
+- Real mouse/key input, DOM/JS evaluation, accessibility tree, text/HTML
+- History navigation (back/forward/reload), tab history and window bounds
+- Frame listing and frame-scoped `eval` / `text` / `html` / `wait`
+- Screenshots (viewport, element, full page), PDF, uploads, downloads
+- Console, exceptions, network requests and response bodies
+- Cookies, localStorage/sessionStorage, dialogs, device/network emulation
+- Raw CDP passthrough for anything not wrapped
+- Local-only HTTP API with a per-run token
+- Windows 10/11, Microsoft Edge
 
 ## Requirements
 
 - Windows 10/11
 - Microsoft Edge (stable)
-- Node.js 22 or newer
+- Node.js 22 or newer (`node --version`)
 
 ## Install
 
@@ -55,172 +39,145 @@ cd dsh-edge-bridge
 .\scripts\install.ps1
 ```
 
-The installer links `app/` to `%USERPROFILE%\.dsh\browser\app` and `skill/` to `%USERPROFILE%\.dsh\skills\edge-browser` as junctions, and writes `dshedge` / `dshedge-mcp` shims into `%APPDATA%\npm`. Because the runtime is a junction, `git pull` is the upgrade path — no reinstall. Use `-Copy` if the checkout will not stay on this machine.
+The installer links the runtime to `%USERPROFILE%\.dsh\browser\app` and the
+`edge-browser` skill to `%USERPROFILE%\.dsh\skills\edge-browser` as directory
+junctions, so the installed bridge always runs the code in this checkout and the
+skill always matches the repository — no reinstall after a pull. It also creates
+`dshedge.cmd` / `dshedge.ps1` in `%APPDATA%\npm`.
 
-Uninstall:
+Pass `-Copy` to install standalone copies instead of junctions (useful when the
+checkout will not stay on this machine).
+
+For a manual install, copy `app\` and `skill\` to those locations and put
+this on PATH:
 
 ```powershell
-.\scripts\uninstall.ps1              # removes runtime, skill and shims; keeps profiles
-.\scripts\uninstall.ps1 -PurgeData   # also deletes cookies, logins and downloads
+node "$env:USERPROFILE\.dsh\browser\app\cli.mjs" status
 ```
 
 ## Quick start
 
 ```powershell
-dshedge live ensure                  # start/attach your daily Edge with CDP
-dshedge live snapshot                # accessibility tree with uid refs
-dshedge live click --uid e12         # act on a ref
-dshedge live type --uid e15 "hello"  # fill a field
-dshedge live snapshot --find "Save"  # narrow the snapshot
+dshedge live ensure          # start/attach the persistent daily Edge
+dshedge live restart         # if the daily browser is stuck
+dshedge live tabs
+dshedge live open https://example.com
+dshedge live snapshot
+dshedge live shot C:\temp\page.png --full
 ```
 
-Automation profile (separate cookies and history, safe for jobs):
+For the separate automation profile:
 
 ```powershell
-dshedge start https://example.com
-dshedge snapshot --boxes
-dshedge click --uid e3
-dshedge shot C:\temp\page.png --full
+dshedge status
+dshedge start
+dshedge open https://example.com
 ```
 
-`dshedge live ...` may restart the daily Edge if it is running without CDP. It closes only windows using `edge-daily` and reopens with `--restore-last-session`; save unsaved form input first.
-
-## MCP
-
-```powershell
-dshedge-mcp
-```
-
-Generic MCP client config:
-
-```json
-{
-  "mcpServers": {
-    "dshedge": {
-      "command": "node",
-      "args": ["C:\\Users\\you\\.dsh\\browser\\app\\mcp.mjs"]
-    }
-  }
-}
-```
-
-Tools: `browser_snapshot`, `browser_click`, `browser_type`, `browser_navigate`, `browser_tabs`, `browser_screenshot`, `browser_evaluate`, `browser_wait`, `browser_console`, `browser_network`, `browser_network_body`, `browser_dialog`, `browser_cdp`.
-
-The MCP server is a facade over the same HTTP API; it does not open a second browser. Each MCP process gets its own session id, so two clients do not fight over the selected tab.
-
-## How refs work
-
-`snapshot` renders the page as an indented accessibility tree:
+## Architecture
 
 ```
-- RootWebArea "Basic Fixture"
-  - heading "Basic Fixture" [level=1] [uid=e2]
-  - button "Click me" [uid=e3] [box=16,120,80,32]
-  - textbox "name" [uid=e5]
+CLI / agent
+    │  JSON over HTTP, 127.0.0.1:9333 (token auth)
+    ▼
+bridge daemon
+    │  Chrome DevTools Protocol over WebSocket
+    ├── automation Edge   127.0.0.1:9334   ~/.dsh/browser/edge-profile
+    └── daily Edge        127.0.0.1:9449   ~/.dsh/browser/edge-daily
 ```
 
-- `[uid=eN]` is only present on nodes backed by a DOM node.
-- Refs belong to the current document generation; `Page.frameNavigated` bumps the generation and clears them.
-- A ref that is not in the latest snapshot fails with `STALE_REF` and tells you to snapshot again. It never silently falls back to a selector.
-- `--depth N` limits the tree, `--max-nodes N` caps output, `--boxes` adds viewport boxes for actionable nodes, `--find text` filters lines.
-- Refs are top-frame only. For same-process iframes use `frames` plus `--frame` with `eval`/`text`/`html`/`wait`.
+Why the two profiles: Chromium/Edge 136+ refuse `--remote-debugging-port` when
+`--user-data-dir` is the default Edge profile. A dedicated, path-stable profile avoids
+that restriction and keeps automation away from the user's normal browser state.
+Never change `--user-data-dir` on an existing profile: Edge binds extension and
+sign-in settings to that path and will invalidate them when it changes.
 
-## Sessions and leases
-
-Every request may carry a session id (`--session`, `DSH_EDGE_SESSION`, or the MCP process's own id). A session remembers its own selected tab, so two agents can work on different tabs of one browser.
-
-The first session that creates or acts on a tab owns it. Another session gets `TAB_BUSY`; pass `--force` to override. `tabs` shows the owner in brackets.
-
-## Network routes
-
-```powershell
-dshedge route add "*api/data*" --status 200 --body '{"value":"mocked"}' --content-type application/json
-dshedge route add "*analytics*" --abort
-dshedge route list
-dshedge route clear
-```
-
-Interception is enabled only while at least one route exists. Unmatched requests are continued unchanged.
-
-## Storage state
-
-```powershell
-dshedge state save C:\temp\auth.json    # cookies + localStorage for the current origin
-dshedge state load C:\temp\auth.json
-```
-
-This is meant for reproducing a login, not for extracting passwords. Cookie values are written to the file in plain text; treat it as a secret.
-
-## Commands
+## Command overview
 
 | Task | Command |
 | --- | --- |
-| Daily browser | prefix a page command with `live` |
-| Lifecycle | `live ensure`, `live restart`, `status`, `start [url]`, `stop [--all]` |
-| Tabs | `tabs`, `new <url>`, `activate <tab>`, `close [tab] [--force]`, `detach <tab>` |
+| Daily browser | prefix any page command with `live` |
+| Start / status | `dshedge live ensure`, `dshedge status` |
+| Tabs | `tabs`, `new <url>`, `activate <tab>`, `close [tab]` |
 | Navigate | `open <url>`, `back`, `forward`, `reload [--hard]`, `history` |
-| Observe | `snapshot [--depth N] [--max-nodes N] [--boxes] [--find s]`, `text [sel]`, `html [sel]` |
-| Act | `click <sel> \| --uid eN`, `type <sel> "text" \| --uid eN`, `hover`, `press`, `scroll`, `upload` |
-| Wait | `wait <sel>`, `wait --fn "<expr>"` |
-| Capture | `shot [path] [--full] [--selector s] [--format png\|jpeg]`, `pdf [path]` |
+| Window | `window [--maximize|--minimize|--normal] [--width px --height px]` |
+| Frames | `frames`; `eval/text/html/wait --frame <id|url>` |
+| JavaScript | `eval "<expr>"`, `--file script.js` |
+| Read | `snapshot`, `text [sel]`, `html [sel]` |
+| Screenshot / PDF | `shot [path] [--full]`, `pdf [path]` |
+| Input | `click`, `type`, `press`, `hover`, `scroll`, `upload` |
 | Debug | `console`, `net`, `body <requestId>`, `cdp <Method> '<json>'` |
-| State | `cookies`, `storage`, `dialog`, `dialog-policy`, `downloads`, `emulate` |
-| Traffic | `route add\|list\|clear` |
-| Reuse | `state save\|load <file>` |
-| Window | `window [--maximize\|--minimize\|--normal\|--fullscreen] [--width px --height px]` |
-| Frames | `frames`; `eval/text/html/wait --frame <id\|url>` |
+| State | `cookies`, `storage`, `dialog`, `downloads`, `emulate` |
 
-`--tab` accepts a full id, an 8-char id prefix, an index, a URL/title substring, or `active`. `--json` makes HTTP-backed commands machine-readable.
+Run `dshedge help` for the full command list and `skill/references/api.md` for the
+HTTP API.
 
-Selectors: CSS, `text=Sign in` (exact, then shortest containing element), `xpath=//button[...]`, and shadow DOM with `my-app >>> button.primary`.
+### Selectors
+
+- CSS: `#id`, `.class`, `[data-testid=...]`
+- Text: `text=Sign in`
+- XPath: `xpath=//button[contains(., "Save")]`
+- Shadow DOM: `my-app >>> button.primary`
+
+Prefer URL substrings or full tab ids for `--tab`; numeric indexes shift when tabs
+open or close.
 
 ## Security
 
-- The bridge binds to `127.0.0.1`, rejects non-loopback `Host` headers, and requires a per-run token from `~/.dsh/browser/state.json`.
-- HTTP is token-gated except `GET /health`, which reports only bridge/Edge status and ports. Raw CDP on `9334`/`9449` is **not** authenticated: any local process that can reach those ports controls that browser. Never expose or forward them.
-- `live` controls your real profile. `cookies --clear` and `storage --clear` are destructive; live cookie clearing requires `--force`.
-- Profiles contain cookies, sessions and saved passwords. Treat `~/.dsh/browser` and any `state save` file as secrets.
-- No CAPTCHA bypass, stealth or anti-bot promise. Attaching to a real profile is the honest advantage; detection is still possible.
+- The bridge binds to `127.0.0.1` and requires `x-dsh-token` from
+  `~/.dsh/browser/state.json`.
+- The daily CDP port `9449` is local but has **no authentication**. Any local process
+  that can reach it can control the daily browser. Do not expose or forward it.
+- Profiles contain cookies, sessions and potentially saved passwords. Treat them as
+  private and keep this tool on a trusted machine.
+- `live ensure` may restart the daily Edge to acquire CDP, using
+  `--restore-last-session`. It closes only windows using the daily profile; other
+  Edge profiles are left alone. Save unsaved form input before running it.
+- `stop --all` closes the automation Edge only, not the daily browser.
 
 ## Limitations
 
-- Windows only; Edge only.
-- One Edge instance per profile; the CDP port must be free.
-- `live ensure` can restart your daily Edge (with session restore). Other Edge profiles are left alone.
-- Uid refs are top-frame only. Cross-origin iframes/OOPIFs need `frames`/raw CDP; full OOPIF action support is not implemented.
-- OS file pickers, print dialogs and native save-as dialogs are outside CDP.
-- `state save/load` covers cookies and localStorage for the current origin; sessionStorage and IndexedDB are not included.
-- The bridge is a local developer/agent tool, not a multi-user service.
+- Windows only (Edge discovery and process management are Windows-specific).
+- One Edge instance per profile; the port must be free.
+- Page helpers (`eval`, `click`, `text`, ...) operate on the top frame. Same-process
+  iframes can be read with `frames` and `--frame`; OOPIF/cross-origin frames and
+  service workers need raw browser-level CDP (`--tab browser`) with `Target` sessions.
+- The CLI remembers tabs it activated or opened. If you switch tabs manually, use a
+  URL substring or full tab id instead of `--tab active`.
+- `chrome-extension://` and `edge://` targets may be restricted by Edge regardless of
+  this tool.
+- This is a local developer tool, not a hardened multi-user service.
 
 ## Tests
 
+The integration suite launches its own Edge profile on ephemeral ports and serves
+local fixture pages, so it never touches the daily browser or its tabs.
+
 ```powershell
-npm run check
 npm test
-# desktop-free run (window and live-profile scenarios are skipped):
+# or, for CI / a desktop-free session (window and live tests are skipped):
 $env:DSH_TEST_HEADLESS='1'; npm test
 ```
 
-The suite launches its own Edge profile on ephemeral ports and serves local fixtures, so it never touches your daily browser. It covers lifecycle, crash recovery, tab refs and leases, snapshot uid refs and stale-ref errors, actionability, forms/shadow DOM, frames, screenshots/PDF, console/network/body, network routes, storage state, cookies, dialogs, uploads, downloads, window bounds, live-profile isolation, bridge restarts and an MCP round trip.
-
-CI runs the headless subset on Windows. The `window` and `live profile` scenarios need a desktop session and are marked skipped in that run.
+It covers lifecycle, tab churn, navigation/history, slow-document waits,
+beforeunload, DOM/input/shadow DOM, forms, Unicode, screenshots/PDF, JPEG and
+emulation-state restoration, tall-page caps, console/network bodies, cookies/storage,
+dialogs, uploads, downloads, frames, window bounds, raw browser CDP, bridge restart,
+Edge crash recovery, live-profile isolation and bridge/tab soak loops.
 
 ## Development
 
-```
-app/bridge.mjs    daemon, Edge lifecycle, sessions, HTTP routes
-app/page.mjs      per-tab observation, actionability, actions, network, state
-app/snapshot.mjs  accessibility-tree rendering and the uid registry
-app/cdp.mjs       minimal CDP WebSocket client
-app/cli.mjs       dshedge CLI
-app/mcp.mjs       MCP stdio facade
+```powershell
+node --check app\bridge.mjs
+node --check app\page.mjs
+node --check app\cdp.mjs
+node --check app\cli.mjs
 ```
 
-`npm run check` syntax-checks every entry point. The runtime is intentionally dependency-free; new dependencies need a very good reason.
+The bridge is intentionally dependency-free. `app/cdp.mjs` is a small CDP client over
+Node's global `WebSocket`; `app/page.mjs` contains page-level actions; `app/bridge.mjs`
+owns Edge lifecycle and the HTTP server; `app/cli.mjs` is the user-facing client.
 
 ## License
 
 MIT. See [LICENSE](LICENSE).
-
-
-

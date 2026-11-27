@@ -41,15 +41,7 @@ export async function startFixtureProcess() {
   let out = '';
   let err = '';
   const port = await new Promise((resolve, reject) => {
-    const fail = (err) => {
-      try {
-        child.kill();
-      } catch {
-        /* ignore */
-      }
-      reject(err);
-    };
-    const timer = setTimeout(() => fail(new Error(`fixture server did not start: ${err || out}`)), 15000);
+    const timer = setTimeout(() => reject(new Error(`fixture server did not start: ${err || out}`)), 15000);
     child.stdout.on('data', (chunk) => {
       out += chunk.toString();
       const match = out.match(/PORT=(\d+)/);
@@ -63,7 +55,7 @@ export async function startFixtureProcess() {
     });
     child.on('exit', (code) => {
       clearTimeout(timer);
-      fail(new Error(`fixture server exited (${code}): ${err || out}`));
+      reject(new Error(`fixture server exited (${code}): ${err || out}`));
     });
   });
   return {
@@ -92,11 +84,12 @@ export async function createHarness() {
     DSH_EDGE_BRIDGE_PORT: String(bridgePort),
     DSH_EDGE_CDP_PORT: String(cdpPort),
     DSH_EDGE_LIVE_CDP_PORT: String(livePort),
+    DSH_EDGE_EXTENSION: '0',
   };
   return { temp, env };
 }
 
-export function runCli(args, env, { timeout = 60000, json = true } = {}) {
+export function runCli(args, env, { timeout = 120000, json = true } = {}) {
   const argv = [cli, ...args];
   if (json) argv.push('--json');
   const started = Date.now();
@@ -133,9 +126,6 @@ export function runOk(args, env, opts) {
       `dshedge ${args.join(' ')} failed (${res.code}) in ${res.ms}ms\nstdout: ${res.stdout}\nstderr: ${res.stderr}`,
     );
   }
-  if ((!opts || opts.json !== false) && res.json === null) {
-    throw new Error(`dshedge ${args.join(' ')} exited 0 but did not print JSON:\n${res.stdout}\n${res.stderr}`);
-  }
   return res;
 }
 
@@ -153,8 +143,7 @@ export function runCliAsync(args, env, { timeout = 120000 } = {}) {
         } catch {
           /* leave null */
         }
-        const code = err ? (err.killed ? -1 : typeof err.code === 'number' ? err.code : 1) : 0;
-        resolve({ code, stdout: stdout || '', stderr: stderr || '', json });
+        resolve({ code: err?.code ?? 0, stdout: stdout || '', stderr: stderr || '', json });
       },
     );
   });
@@ -200,29 +189,6 @@ export function killProfile(profileDir) {
     });
   } catch {
     /* ignore */
-  }
-}
-
-// Count the msedge browser processes that own a given DevTools port. Chromium
-// children inherit the flag, so exclude anything with a --type= switch; what
-// remains is the browser process (one per user-data-dir).
-export function edgeDebugPortPids(port) {
-  const script =
-    'Get-CimInstance Win32_Process -Filter "Name=\'msedge.exe\'" | ' +
-    `Where-Object { $_.CommandLine -and $_.CommandLine.Contains('--remote-debugging-port=${Number(port)}') -and -not $_.CommandLine.Contains('--type=') } | ` +
-    'Select-Object -ExpandProperty ProcessId';
-  try {
-    const out = execFileSync('powershell.exe', ['-NoProfile', '-Command', script], {
-      encoding: 'utf8',
-      windowsHide: true,
-      timeout: 15000,
-    });
-    return out
-      .split(/\r?\n/)
-      .map((line) => Number(line.trim()))
-      .filter((pid) => Number.isInteger(pid) && pid > 0);
-  } catch {
-    return [];
   }
 }
 

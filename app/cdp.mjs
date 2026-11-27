@@ -23,7 +23,6 @@ export class Cdp extends EventEmitter {
     this.ws = null;
     this.connected = false;
     this.closed = false;
-    this.closeEmitted = false;
     this.sessions = new Map();
   }
 
@@ -42,7 +41,7 @@ export class Cdp extends EventEmitter {
       this.connected = false;
       this.closed = true;
       this.#rejectAll(new CdpError(`${this.label}: connection closed`, 'CLOSED'));
-      this.#emitClose();
+      this.emit('close');
     });
     // A listener is required so a socket error does not become an unhandled EventEmitter error.
     ws.addEventListener('error', () => {});
@@ -137,12 +136,6 @@ export class Cdp extends EventEmitter {
     this.pending.clear();
   }
 
-  #emitClose() {
-    if (this.closeEmitted) return;
-    this.closeEmitted = true;
-    this.emit('close');
-  }
-
   send(method, params = {}, { sessionId, timeout } = {}) {
     if (!this.ws || this.ws.readyState !== 1) {
       return Promise.reject(new CdpError(`${this.label}: not connected`, 'NOT_CONNECTED'));
@@ -150,16 +143,12 @@ export class Cdp extends EventEmitter {
     const id = ++this.nextId;
     const payload = { id, method, params };
     if (sessionId) payload.sessionId = sessionId;
-    const requested = Number(timeout ?? this.defaultTimeout);
-    // Node clamps setTimeout values above 2^31-1 to 1ms, which turns a huge
-    // caller timeout into an instant failure. Clamp once, here.
-    const ms = Number.isFinite(requested) ? Math.min(Math.max(1, requested), 2 ** 31 - 1) : this.defaultTimeout;
 
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new CdpError(`${this.label}: ${method} timed out after ${ms}ms`, 'TIMEOUT'));
-      }, ms);
+        reject(new CdpError(`${this.label}: ${method} timed out after ${timeout ?? this.defaultTimeout}ms`, 'TIMEOUT'));
+      }, timeout ?? this.defaultTimeout);
       this.pending.set(id, { resolve, reject, timer, method });
       try {
         this.ws.send(JSON.stringify(payload));
@@ -180,6 +169,5 @@ export class Cdp extends EventEmitter {
       /* ignore */
     }
     this.#rejectAll(new CdpError(`${this.label}: closed`, 'CLOSED'));
-    this.#emitClose();
   }
 }

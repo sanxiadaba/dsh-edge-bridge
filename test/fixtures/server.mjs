@@ -10,21 +10,13 @@ const basic = page(
   'Basic Fixture',
   `
   <h1 id="title">Basic Fixture</h1>
-  <button id="btn" onmouseover="this.dataset.hover='1'" onclick="document.getElementById('out').textContent='clicked'">Click me</button>
-  <button id="disabled" disabled>Disabled</button>
-  <input id="hidden" style="display:none">
-  <input id="readonly" readonly value="locked">
-  <input id="check" type="checkbox">
-  <select id="sel"><option value="a">Alpha</option></select>
-  <div id="plain">plain text</div>
-  <div id="edit" contenteditable="true"></div>
+  <button id="btn" onclick="document.getElementById('out').textContent='clicked'">Click me</button>
   <div id="out">idle</div>
   <input id="name" placeholder="name">
   <input id="number" type="number" value="42">
   <select id="choice"><option value="a">Alpha</option><option value="b">Beta</option></select>
   <textarea id="notes"></textarea>
   <a id="next" href="/page2">Next page</a>
-  <a id="popup" href="/page2" target="_blank">Popup</a>
   <my-widget></my-widget>
   <iframe id="frame" title="inner" srcdoc="<title>Inside</title><h1 id='inside'>Frame Inside</h1><button id='frame-btn'>Frame Button</button>"></iframe>
   <script>
@@ -59,9 +51,8 @@ const form = page(
 
 const dialog = page(
   'Dialog Fixture',
-  `<button id="alert" onclick="alert('hello-dialog'); window.__alerted=(window.__alerted||0)+1">Alert</button>
+  `<button id="alert" onclick="alert('hello-dialog')">Alert</button>
    <button id="confirm" onclick="window.__confirmResult = confirm('sure?')">Confirm</button>
-   <button id="prompt" onclick="window.__promptResult = prompt('name?', 'default')">Prompt</button>
    <div id="result"></div>`,
 );
 
@@ -79,13 +70,13 @@ const consolePage = page(
 
 const slow = page(
   'Slow Fixture',
-  `<div id="slot">waiting</div>
-   <script>setTimeout(() => { const d = document.getElementById('slot'); d.id = 'slow'; d.textContent = 'done'; document.body.dataset.ready = '1'; }, 700);</script>`,
+  `<div id="slow">waiting</div>
+   <script>setTimeout(() => { document.getElementById('slow').textContent = 'done'; document.body.dataset.ready = '1'; }, 700);</script>`,
 );
 
 const upload = page(
   'Upload Fixture',
-  `<label for="file">Upload file</label><input id="file" type="file"><div id="picked"></div>
+  `<input id="file" type="file"><div id="picked"></div>
    <script>document.getElementById('file').addEventListener('change', (e) => {
      document.getElementById('picked').textContent = e.target.files[0] ? e.target.files[0].name : '';
    });</script>`,

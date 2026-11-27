@@ -4,18 +4,17 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import net from 'node:net';
 import crypto from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-
-import { VERSION } from './version.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BRIDGE = path.join(__dirname, 'bridge.mjs');
 const HOME = os.homedir();
 const DATA_DIR = process.env.DSH_EDGE_DATA || path.join(HOME, '.dsh', 'browser');
 const STATE_FILE = path.join(DATA_DIR, 'state.json');
+const EXT_DIR = path.join(DATA_DIR, 'extension');
+const EXT_TOKEN_FILE = path.join(DATA_DIR, 'extension-token');
 const DEFAULT_PORT = Number(process.env.DSH_EDGE_BRIDGE_PORT || 9333);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -24,6 +23,7 @@ const BOOL_FLAGS = new Set([
   'full',
   'clear',
   'headless',
+  'new',
   'edge',
   'all',
   'open',
@@ -34,8 +34,10 @@ const BOOL_FLAGS = new Set([
   'http-only',
   'secure',
   'no-wait',
+  'outer',
   'failed-only',
   'help',
+  'verbose',
   'force',
   'submit',
   'inner',
@@ -48,9 +50,7 @@ const BOOL_FLAGS = new Set([
   'fullscreen',
   'normal',
   'live',
-  'boxes',
-  'include-snapshot',
-  'abort',
+  'no-shortcuts',
 ]);
 
 function parseArgs(argv) {
@@ -83,13 +83,7 @@ function parseArgs(argv) {
       }
     }
     if (Object.prototype.hasOwnProperty.call(flags, name)) {
-      // `--file` may legitimately repeat; every other scalar flag is last-wins
-      // so a typo cannot silently produce an array that breaks downstream code.
-      if (name === 'file') {
-        flags[name] = Array.isArray(flags[name]) ? [...flags[name], value] : [flags[name], value];
-      } else {
-        flags[name] = value;
-      }
+      flags[name] = Array.isArray(flags[name]) ? [...flags[name], value] : [flags[name], value];
     } else {
       flags[name] = value;
     }
@@ -105,30 +99,12 @@ function readState() {
   }
 }
 
-function clampTimeout(value, fallback) {
-  const n = Number(value ?? fallback);
-  if (!Number.isFinite(n)) throw new Error(`invalid timeout: ${value}`);
-  return Math.min(Math.max(1, Math.trunc(n)), 2 ** 31 - 1);
-}
-
-function intFlag(value, name, { min = 0 } = {}) {
-  if (typeof value !== 'number' && typeof value !== 'string') {
-    throw new Error(`${name} must be an integer >= ${min}`);
-  }
-  if (typeof value === 'string' && !value.trim()) {
-    throw new Error(`${name} must be an integer >= ${min}`);
-  }
-  const n = Number(value);
-  if (!Number.isInteger(n) || n < min) throw new Error(`${name} must be an integer >= ${min}`);
-  return n;
-}
-
 async function health(port) {
   try {
     const res = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(1500) });
     if (!res.ok) return null;
     const data = await res.json();
-    return data?.ok && data.app === 'dsh-edge-bridge' ? data : null;
+    return data?.ok ? data : null;
   } catch {
     return null;
   }
@@ -136,17 +112,7 @@ async function health(port) {
 
 async function ensureBridge() {
   const state = readState();
-  if (state?.port) {
-    const healthInfo = await health(state.port);
-    if (healthInfo) {
-      if (healthInfo.version && healthInfo.version !== VERSION) {
-        process.stderr.write(
-          `warning: bridge is ${healthInfo.version}, CLI is ${VERSION}; run "dshedge stop" then retry\n`,
-        );
-      }
-      return state;
-    }
-  }
+  if (state?.port && (await health(state.port))) return state;
 
   const child = spawn(process.execPath, [BRIDGE, '--serve'], {
     detached: true,
@@ -156,47 +122,16 @@ async function ensureBridge() {
   });
   child.unref();
 
-  const started = Date.now();
-  const deadline = started + 15000;
-  let checkedPort = false;
+  const deadline = Date.now() + 15000;
   while (Date.now() < deadline) {
     await sleep(150);
     const fresh = readState();
     if (fresh?.port && (await health(fresh.port))) return fresh;
-    if (!checkedPort && Date.now() - started > 3000) {
-      checkedPort = true;
-      let pidAlive = false;
-      if (fresh?.pid) {
-        try {
-          process.kill(fresh.pid, 0);
-          pidAlive = pidIsBridge(fresh.pid);
-        } catch {
-          pidAlive = false;
-        }
-      }
-      if (!pidAlive && (await portInUse(DEFAULT_PORT))) {
-        throw new Error(`bridge port ${DEFAULT_PORT} is already in use by another process`);
-      }
-    }
   }
   throw new Error(
     `bridge did not start on port ${DEFAULT_PORT}. Check ${path.join(DATA_DIR, 'logs', 'bridge.log')} ` +
       'or run "dshedge status".',
   );
-}
-
-function portInUse(port) {
-  return new Promise((resolve) => {
-    const socket = net.connect({ host: '127.0.0.1', port: Number(port) });
-    const done = (value) => {
-      socket.destroy();
-      resolve(value);
-    };
-    socket.setTimeout(500);
-    socket.once('connect', () => done(true));
-    socket.once('error', () => done(false));
-    socket.once('timeout', () => done(false));
-  });
 }
 
 async function rawCall(state, pathname, body = {}, timeout = 180000) {
@@ -208,7 +143,7 @@ async function rawCall(state, pathname, body = {}, timeout = 180000) {
       'x-dsh-bridge': '1',
     },
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(clampTimeout(timeout, 180000)),
+    signal: AbortSignal.timeout(timeout),
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok || data.ok === false) {
@@ -218,13 +153,12 @@ async function rawCall(state, pathname, body = {}, timeout = 180000) {
 }
 
 async function call(pathname, body = {}, flags = {}) {
-  // `--session` routes the tab; `--cdp-session` is the raw CDP flat session.
-  if (flags.session) body.session = String(flags.session);
-  if (flags.live && pathname !== '/ensure' && pathname !== '/shutdown') {
+  if (flags.live && !pathname.startsWith('/ext') && pathname !== '/ensure' && pathname !== '/shutdown') {
     body.live = true;
+    if (flags.browser) body.browser = String(flags.browser);
   }
   const state = await ensureBridge();
-  return rawCall(state, pathname, body, Number(flags.timeout || 180000) + 5000);
+  return rawCall(state, pathname, body, Number(flags.timeout || 180000));
 }
 
 function emit(flags, data, human) {
@@ -256,34 +190,31 @@ function printTabs(tabs) {
   for (const t of tabs) {
     const mark = `${t.active ? '*' : ' '}${t.attached ? '+' : ' '}`;
     const id = String(t.id).includes(':') ? t.id : String(t.id).slice(0, 8);
-    const owner = t.owner ? ` [${t.owner}]` : '';
-    process.stdout.write(`${mark} ${t.index}  ${id}  ${clip(t.title || '(untitled)', 60)}  ${clip(t.url, 110)}${owner}\n`);
+    process.stdout.write(`${mark} ${t.index}  ${id}  ${clip(t.title || '(untitled)', 60)}  ${clip(t.url, 110)}\n`);
   }
 }
 
 function openPath(target) {
   try {
     spawn('explorer.exe', [target], { detached: true, stdio: 'ignore' }).unref();
-  } catch (err) {
-    process.stderr.write(`warning: could not open ${target}: ${err.message}\n`);
+  } catch {
+    /* ignore */
   }
 }
 
 function openUrl(url) {
   try {
     spawn('cmd.exe', ['/c', 'start', '', url], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
-  } catch (err) {
-    process.stderr.write(`warning: could not open ${url}: ${err.message}\n`);
+  } catch {
+    /* ignore */
   }
 }
 
 function killAutomationEdge() {
   const profile = path.join(DATA_DIR, 'edge-profile');
-  const needle = profile.replace(/'/g, "''");
   const script =
-    `$needle='${needle}'; ` +
     'Get-CimInstance Win32_Process -Filter "Name=\'msedge.exe\'" | ' +
-    'Where-Object { $_.CommandLine -and $_.CommandLine.ToLower().Contains($needle.ToLower()) } | ' +
+    `Where-Object { $_.CommandLine -like '*${profile.replace(/'/g, "''")}*' } | ` +
     'ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }';
   try {
     execFileSync('powershell.exe', ['-NoProfile', '-Command', script], {
@@ -311,6 +242,124 @@ function pidIsBridge(pid) {
   }
 }
 
+function edgeExecutable() {
+  const candidates = [
+    process.env.DSH_EDGE_PATH,
+    process.env['ProgramFiles(x86)'] && path.join(process.env['ProgramFiles(x86)'], 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+    process.env.ProgramFiles && path.join(process.env.ProgramFiles, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+    process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+  ].filter(Boolean);
+  return candidates.find((candidate) => fs.existsSync(candidate)) || 'msedge.exe';
+}
+
+function extensionArgs() {
+  return [
+    '--enable-developer-mode',
+    `--load-extension=${EXT_DIR}`,
+    '--restore-last-session',
+  ];
+}
+
+function closeAllEdge() {
+  try {
+    execFileSync(
+      'powershell.exe',
+      ['-NoProfile', '-Command', 'Stop-Process -Name msedge -Force -ErrorAction SilentlyContinue'],
+      { stdio: 'ignore', windowsHide: true, timeout: 15000 },
+    );
+  } catch {
+    /* ignore */
+  }
+}
+
+function launchEdgeWithExtension() {
+  const edge = edgeExecutable();
+  spawn(edge, extensionArgs(), { detached: true, stdio: 'ignore', windowsHide: false }).unref();
+}
+
+function patchEdgeShortcuts() {
+  const script = `
+$ErrorActionPreference = 'SilentlyContinue'
+$ext = ${JSON.stringify(EXT_DIR)}
+$flags = '--enable-developer-mode --load-extension="' + $ext + '" --restore-last-session'
+$dirs = @(
+  (Join-Path $env:APPDATA 'Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar'),
+  (Join-Path $env:USERPROFILE 'Desktop'),
+  (Join-Path $env:PUBLIC 'Desktop'),
+  (Join-Path $env:ProgramData 'Microsoft\\Windows\\Start Menu\\Programs'),
+  (Join-Path $env:APPDATA 'Microsoft\\Windows\\Start Menu\\Programs')
+)
+$backup = '${path.join(DATA_DIR, 'backup', 'shortcuts').replace(/\\/g, '\\\\')}'
+New-Item -ItemType Directory -Force -Path $backup | Out-Null
+$ws = New-Object -ComObject WScript.Shell
+$changed = @()
+foreach ($dir in $dirs) {
+  if (-not (Test-Path $dir)) { continue }
+  Get-ChildItem -Path $dir -Filter '*.lnk' -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+    $s = $ws.CreateShortcut($_.FullName)
+    if ($s.TargetPath -like '*msedge.exe') {
+      if ($s.Arguments -notlike '*--load-extension*') {
+        Copy-Item $_.FullName (Join-Path $backup $_.Name) -Force
+        $s.Arguments = (($s.Arguments + ' ' + $flags).Trim())
+        $s.Save()
+        $changed += $_.FullName
+      }
+    }
+  }
+}
+$changed | ConvertTo-Json -Compress
+`;
+  try {
+    const out = execFileSync('powershell.exe', ['-NoProfile', '-Command', script], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 30000,
+    }).trim();
+    return out ? JSON.parse(out) : [];
+  } catch {
+    return [];
+  }
+}
+
+async function waitForExtension(timeout = 45000) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    const data = await call('/live/status', {}, {});
+    const online = (data.clients || []).filter((client) => client.connected);
+    if (online.length) return data;
+    await sleep(1000);
+  }
+  return null;
+}
+
+function ensureExtension() {
+  fs.mkdirSync(EXT_DIR, { recursive: true });
+  let token = '';
+  try {
+    token = fs.readFileSync(EXT_TOKEN_FILE, 'utf8').trim();
+  } catch {
+    /* create below */
+  }
+  if (!token) {
+    token = crypto.randomBytes(24).toString('hex');
+    fs.writeFileSync(EXT_TOKEN_FILE, token);
+  }
+  for (const file of ['manifest.json', 'background.js']) {
+    const dest = path.join(EXT_DIR, file);
+    if (!fs.existsSync(dest)) {
+      const source = path.join(__dirname, 'extension-template', file);
+      if (fs.existsSync(source)) fs.copyFileSync(source, dest);
+    }
+  }
+  const config = `// Generated by dshedge. Do not share this file.\nself.DSH_CONFIG = ${JSON.stringify(
+    { bridge: `http://127.0.0.1:${DEFAULT_PORT}`, token },
+    null,
+    2,
+  )};\n`;
+  fs.writeFileSync(path.join(EXT_DIR, 'config.js'), config);
+  return { token, dir: EXT_DIR };
+}
+
 const help = `dshedge — control the user's Microsoft Edge over CDP
 
 USAGE
@@ -320,13 +369,11 @@ LIFECYCLE
   start [url] [--headless]       Start the bridge and Edge (idempotent)
   stop [--edge|--all]            Stop the bridge; --edge also closes Edge
   status                         Show bridge, Edge and tab state
-  version                        Print the CLI version
   profile [--open]               Print the automation profile path
-  tabs                           List tabs (index, id, title, url, owner)
+  tabs                           List tabs (index, id, title, url)
   new <url>                      Open a new tab
-  close [tab] [--force]          Close a tab (--force overrides a session lease)
-  activate <tab>                 Select a tab for this session
-  detach <tab>                   Detach CDP without closing the tab
+  close [tab]                    Close a tab
+  activate <tab>                 Focus a tab
 
 LIVE — your daily Edge profile, full CDP (no extension)
   live ensure                    Ensure daily Edge is running with CDP; restart if needed
@@ -351,21 +398,18 @@ PAGE
                                  --frame <id|url> evaluates inside an iframe
   text [selector]                Visible text of the page or element
   html [selector]                HTML of the page or element
-  snapshot [--depth n] [--max-nodes n] [--boxes] [--find s]
-                                 Accessibility tree with [uid=eN] refs
+  snapshot                       Accessibility tree of the page
   shot [path] [--full] [--format png|jpeg] [--quality n] [--selector sel]
                                  Screenshot (default: ~/.dsh/browser/screenshots)
   pdf [path]                     Save the page as PDF
   devtools [tab] [--open]        URL of the DevTools frontend for a tab
 
 INPUT
-  click <selector> | --uid eN [--force] [--include-snapshot]
-                                 Real mouse click (also --x/--y)
-  type <selector> <text> | --uid eN <text>
-                                 Focus and type (--clear, --submit, --delay)
+  click <selector>               Real mouse click (also --x/--y)
+  type <selector> <text>         Focus and type (--clear, --submit, --delay)
   press <keys>                   Key combo, e.g. "Control+a", "Enter", "Shift+Tab"
-  hover <selector> | --uid eN    Move the mouse to an element
-  scroll [--dy 600]              Wheel scroll (also --selector/--uid)
+  hover <selector>               Move the mouse to an element
+  scroll [--dy 600]              Wheel scroll (also --selector)
   wait <selector> | --fn <js>    Wait until an element or predicate is truthy
   upload <selector> <file...>    Set files on a file input
 
@@ -373,8 +417,6 @@ DEBUG
   console [--clear] [--level]    Captured console/exception/log entries
   net [--clear] [--filter]       Captured network requests
   body <requestId>               Response body of a captured request
-  route add|list|clear           Fulfill or abort matching requests (glob)
-  state save|load <file>         Cookies + localStorage for the current origin
   cdp <Method> [json]            Raw CDP command (--tab browser for browser domain)
   cookies [--clear|--set name=value] [--domain d] [--url u] [--force]
                                  --force is required to clear daily cookies
@@ -385,26 +427,18 @@ DEBUG
   downloads                      List downloads
 
 COMMON FLAGS
-  --tab <id|8-char-id|url-substring|index|active>  Target tab
-  --uid <eN>                                   Element ref from snapshot
-  --session <id>                               Session for tab routing and leases
-  --cdp-session <id>                           Raw CDP flat session (cdp command)
-  --frame <id|url-substring>                   iframe for eval/text/html/wait
-  --json                                       Machine-readable output
-  --timeout <ms>                               Request timeout
-  --force                                      Override actionability or a tab lease
-
-MCP
-  dshedge-mcp                   MCP stdio server (12 browser tools)
+  --tab <id|url-substring|index|active>      Target tab
+  --frame <id|url-substring>                 iframe for eval/text/html/wait
+  --json                                     Machine-readable output
+  --timeout <ms>                             Request timeout
 
 EXAMPLES
   dshedge start https://example.com
-  dshedge snapshot --boxes
-  dshedge click --uid e3
-  dshedge type --uid e5 "hello" --clear
   dshedge eval "document.title"
-  dshedge route add "*api/*" --status 200 --body '{"ok":true}'
-  dshedge state save C:\\temp\\auth.json
+  dshedge click "text=Sign in"
+  dshedge type "#email" "me@example.com" --clear
+  dshedge shot C:\\temp\\page.png --full
+  dshedge console --clear
   dshedge cdp Runtime.evaluate '{"expression":"1+1"}' --tab browser
 `;
 
@@ -448,14 +482,11 @@ async function main() {
     case 'stop':
     case 'shutdown': {
       const state = readState();
-      const closeEdge = Boolean(flags.edge || flags.all);
       if (!state?.port) {
-        // Even with no state file, --all should still close the automation Edge.
-        if (closeEdge) killAutomationEdge();
-        if (flags.json) process.stdout.write(JSON.stringify({ ok: true, stopped: false, reason: 'not running' }) + '\n');
-        else process.stdout.write('bridge is not running\n');
+        process.stdout.write('bridge is not running\n');
         return;
       }
+      const closeEdge = Boolean(flags.edge || flags.all);
       try {
         const data = await rawCall(state, '/shutdown', { closeEdge }, 5000);
         for (let i = 0; i < 30; i++) {
@@ -466,39 +497,18 @@ async function main() {
           killAutomationEdge();
           await sleep(1200);
         }
-        if (flags.json) {
-          process.stdout.write(JSON.stringify({ ok: true, stopped: true, closeEdge: Boolean(data.closeEdge) }) + '\n');
-        } else {
-          process.stdout.write(data.closeEdge ? 'bridge stopped, Edge closed\n' : 'bridge stopped\n');
-        }
+        process.stdout.write(data.closeEdge ? 'bridge stopped, Edge closed\n' : 'bridge stopped\n');
       } catch {
         if (closeEdge) killAutomationEdge();
-        // If the port still answers with this pid, the daemon is alive even
-        // though /shutdown failed; don't declare it stale.
-        const live = await health(state.port);
-        if (live?.pid === state.pid) {
-          try {
-            process.kill(state.pid);
-            if (flags.json) process.stdout.write(JSON.stringify({ ok: true, stopped: true, killed: true }) + '\n');
-            else process.stdout.write('bridge process killed\n');
-          } catch {
-            if (flags.json) process.stdout.write(JSON.stringify({ ok: true, stopped: true, killed: false }) + '\n');
-            else process.stdout.write('bridge was not running\n');
-          }
-          return;
-        }
         if (!Number.isInteger(Number(state.pid)) || !pidIsBridge(state.pid)) {
-          if (flags.json) process.stdout.write(JSON.stringify({ ok: true, stopped: false, reason: 'stale state' }) + '\n');
-          else process.stdout.write('bridge is not running (stale state)\n');
+          process.stdout.write('bridge is not running (stale state)\n');
           return;
         }
         try {
           process.kill(state.pid);
-          if (flags.json) process.stdout.write(JSON.stringify({ ok: true, stopped: true, killed: true }) + '\n');
-          else process.stdout.write('bridge process killed\n');
+          process.stdout.write('bridge process killed\n');
         } catch {
-          if (flags.json) process.stdout.write(JSON.stringify({ ok: true, stopped: true, killed: false }) + '\n');
-          else process.stdout.write('bridge was not running\n');
+          process.stdout.write('bridge was not running\n');
         }
       }
       return;
@@ -507,8 +517,7 @@ async function main() {
     case 'status': {
       const state = readState();
       const h = state?.port ? await health(state.port) : null;
-      const safeState = state ? { ...state, token: state.token ? '[redacted]' : undefined } : null;
-      const data = { running: Boolean(h), state: safeState, health: h };
+      const data = { running: Boolean(h), state, health: h };
       emit(flags, data, (d) => {
         if (!d.running) {
           process.stdout.write('bridge: stopped\n');
@@ -516,15 +525,15 @@ async function main() {
           return;
         }
         process.stdout.write(
-          `bridge: running pid=${d.state?.pid ?? '?'} http=127.0.0.1:${d.state.port} cdp=127.0.0.1:${d.health.cdpPort}\n`,
+          `bridge: running pid=${d.health.pid} http=127.0.0.1:${d.state.port} cdp=127.0.0.1:${d.health.cdpPort}\n`,
         );
         process.stdout.write(`automation edge: ${d.health.edge || 'not connected'}\n`);
-        process.stdout.write(`automation profile: ${d.state?.profile || d.health.profile || path.join(DATA_DIR, 'edge-profile')}\n`);
-        process.stdout.write(`edge connected: ${d.health.edgeConnected ? 'yes' : 'no'}\n`);
+        process.stdout.write(`automation profile: ${d.health.profile}\n`);
+        process.stdout.write(`automation tabs: ${d.health.tabs}\n`);
         const live = d.health.live;
         if (live) {
           process.stdout.write(
-            `live: ${live.connected ? 'connected' : 'disconnected'}  cdp=127.0.0.1:${live.port}  profile=${path.join(DATA_DIR, 'edge-daily')}\n`,
+            `live: ${live.connected ? 'connected' : 'disconnected'}  cdp=127.0.0.1:${live.port}  profile=${live.profile}\n`,
           );
           if (!live.connected) process.stdout.write('  run: dshedge live ensure\n');
         }
@@ -548,6 +557,17 @@ async function main() {
       return;
     }
 
+    case 'live-wait': {
+      const data = await call('/live/ensure', {}, flags);
+      const tabs = await call('/tabs', { live: true }, flags);
+      emit(flags, { ...data, tabs: tabs.tabs }, (d) => {
+        process.stdout.write(`daily Edge: connected  cdp=127.0.0.1:${d.cdpPort}\n`);
+        printTabs(d.tabs);
+      });
+      return;
+    }
+
+    case 'live-auto-install':
     case 'live-ensure': {
       if (!flags.json) process.stdout.write('ensuring the daily Edge profile has CDP...\n');
       const data = await call('/live/ensure', {}, flags);
@@ -571,10 +591,7 @@ async function main() {
     }
 
     case 'detach': {
-      const data = await call('/tabs/detach', {
-        tab: pos[0] ?? flags.tab,
-        force: Boolean(flags.force),
-      }, flags);
+      const data = await call('/tabs/detach', { tab: pos[0] ?? flags.tab }, flags);
       emit(flags, data, (d) => process.stdout.write(`detached ${d.tab}\n`));
       return;
     }
@@ -595,7 +612,7 @@ async function main() {
     }
 
     case 'close': {
-      const data = await call('/tabs/close', { tab: pos[0] ?? flags.tab, force: Boolean(flags.force) }, flags);
+      const data = await call('/tabs/close', { tab: pos[0] ?? flags.tab }, flags);
       emit(flags, data, (d) => {
         process.stdout.write(`closed ${d.closed}\n`);
         printTabs(d.tabs);
@@ -606,10 +623,7 @@ async function main() {
     case 'activate':
     case 'use': {
       if (!pos[0] && !flags.tab) throw new Error('activate needs a tab');
-      const data = await call('/tabs/activate', {
-        tab: pos[0] ?? flags.tab,
-        force: Boolean(flags.force),
-      }, flags);
+      const data = await call('/tabs/activate', { tab: pos[0] ?? flags.tab }, flags);
       emit(flags, data, () => process.stdout.write('activated\n'));
       return;
     }
@@ -666,11 +680,7 @@ async function main() {
       }
       const body = { tab: flags.tab, action };
       for (const key of ['width', 'height', 'left', 'top']) {
-        if (flags[key] !== undefined) {
-          const n = Number(flags[key]);
-          if (!Number.isFinite(n) || n < 0) throw new Error(`--${key} must be a non-negative number`);
-          body[key] = n;
-        }
+        if (flags[key] !== undefined) body[key] = Number(flags[key]);
       }
       const data = await call('/window', body, flags);
       emit(flags, data, (d) => {
@@ -736,46 +746,34 @@ async function main() {
       const data = await call('/click', {
         tab: flags.tab,
         selector: pos[0] || flags.selector,
-        uid: flags.uid,
         x: flags.x !== undefined ? Number(flags.x) : undefined,
         y: flags.y !== undefined ? Number(flags.y) : undefined,
         button: flags.button || 'left',
-        count: flags.count === undefined ? 1 : Number(flags.count),
+        count: flags.count ? Number(flags.count) : 1,
         force: Boolean(flags.force),
-        includeSnapshot: Boolean(flags['include-snapshot']),
       }, flags);
       emit(flags, data, (d) => {
-        if (d.forced && !d.element) {
-          process.stdout.write(d.dialogPending ? 'clicked (forced); a JavaScript dialog is open\n' : 'clicked (forced, actionability skipped)\n');
-        } else {
-          process.stdout.write(`clicked ${d.element ? `${d.element.tag} "${clip(d.element.text, 60)}"` : `${d.x},${d.y}`}\n`);
-        }
-        if (d.changed && Object.keys(d.changed).length) process.stdout.write(`changed: ${JSON.stringify(d.changed)}\n`);
+        process.stdout.write(`clicked ${d.element ? `${d.element.tag} "${clip(d.element.text, 60)}"` : `${d.x},${d.y}`}\n`);
         if (d.dialogPending) process.stdout.write('a JavaScript dialog is open; handle it with "dshedge dialog"\n');
+        else if (d.element?.covered) process.stdout.write('warning: element was covered by another element\n');
       });
       return;
     }
 
     case 'type': {
       const selector = flags.selector ?? pos[0];
-      let text = flags.text ?? (flags.selector || flags.uid ? pos.join(' ') : pos.slice(1).join(' '));
+      let text = flags.text ?? (flags.selector ? pos.join(' ') : pos.slice(1).join(' '));
       if (typeof text !== 'string') text = String(text ?? '');
-      if (!selector && !flags.uid) throw new Error('type needs a selector or --uid, or --selector with --text');
+      if (!selector) throw new Error('type needs a selector, or --selector with --text');
       const data = await call('/type', {
         tab: flags.tab,
         selector,
-        uid: flags.uid,
         text,
         clear: Boolean(flags.clear),
         submit: Boolean(flags.submit),
         delay: flags.delay ? Number(flags.delay) : 0,
-        force: Boolean(flags.force),
-        includeSnapshot: Boolean(flags['include-snapshot']),
       }, flags);
-      emit(flags, data, (d) => {
-        process.stdout.write(`typed ${d.length} characters\n`);
-        if (d.changed && Object.keys(d.changed).length) process.stdout.write(`changed: ${JSON.stringify(d.changed)}\n`);
-      });
+      emit(flags, data, (d) => process.stdout.write(`typed ${d.length} characters\n`));
       return;
     }
 
@@ -789,17 +787,8 @@ async function main() {
     }
 
     case 'hover': {
-      if (!pos[0] && !flags.selector && !flags.uid && flags.x === undefined && flags.y === undefined) {
-        throw new Error('hover needs a selector, uid or --x/--y');
-      }
-      const data = await call('/hover', {
-        tab: flags.tab,
-        selector: pos[0] || flags.selector,
-        uid: flags.uid,
-        force: Boolean(flags.force),
-        x: flags.x !== undefined ? Number(flags.x) : undefined,
-        y: flags.y !== undefined ? Number(flags.y) : undefined,
-      }, flags);
+      if (!pos[0] && !flags.selector) throw new Error('hover needs a selector');
+      const data = await call('/hover', { tab: flags.tab, selector: pos[0] || flags.selector }, flags);
       emit(flags, data, () => process.stdout.write('hovered\n'));
       return;
     }
@@ -808,12 +797,10 @@ async function main() {
       const data = await call('/scroll', {
         tab: flags.tab,
         selector: flags.selector,
-        uid: flags.uid,
-        force: Boolean(flags.force),
         x: flags.x !== undefined ? Number(flags.x) : undefined,
         y: flags.y !== undefined ? Number(flags.y) : undefined,
         deltaX: Number(flags.dx || 0),
-        deltaY: flags.dy === undefined ? 600 : Number(flags.dy),
+        deltaY: Number(flags.dy || 600),
       }, flags);
       emit(flags, data, (d) => process.stdout.write(`scrolled ${d.deltaX},${d.deltaY}\n`));
       return;
@@ -837,10 +824,7 @@ async function main() {
 
     case 'text': {
       const data = await call('/text', { tab: flags.tab, selector: pos[0] || flags.selector, frame: flags.frame }, flags);
-      emit(flags, data, (d) => {
-        process.stdout.write(d.text + '\n');
-        if (d.truncated) process.stderr.write(`warning: text truncated to ${d.returned} of ${d.length} chars\n`);
-      });
+      emit(flags, data, (d) => process.stdout.write(d.text + '\n'));
       return;
     }
 
@@ -851,28 +835,15 @@ async function main() {
         outer: !flags.inner,
         frame: flags.frame,
       }, flags);
-      emit(flags, data, (d) => {
-        process.stdout.write(d.html + '\n');
-        if (d.truncated) process.stderr.write(`warning: html truncated to ${d.returned} of ${d.length} chars\n`);
-      });
+      emit(flags, data, (d) => process.stdout.write(d.html + '\n'));
       return;
     }
 
     case 'snapshot':
     case 'snap': {
-      const data = await call('/snapshot', {
-        tab: flags.tab,
-        maxNodes: flags['max-nodes'] !== undefined ? intFlag(flags['max-nodes'], '--max-nodes') : undefined,
-        depth: flags.depth !== undefined ? intFlag(flags.depth, '--depth') : undefined,
-        boxes: Boolean(flags.boxes),
-        find: flags.find,
-        frame: flags.frame,
-      }, flags);
+      const data = await call('/snapshot', { tab: flags.tab }, flags);
       emit(flags, data, (d) => {
         process.stdout.write(`${d.title || ''} — ${d.url}\n${d.text}\n`);
-        if (d.truncated) {
-          process.stderr.write(`warning: snapshot truncated to ${d.nodes} of ${d.totalNodes} nodes (use --max-nodes)\n`);
-        }
       });
       return;
     }
@@ -907,7 +878,7 @@ async function main() {
           const status = e.failed ? 'ERR' : e.status || '---';
           const size = e.encodedDataLength !== undefined ? `${Math.round(e.encodedDataLength / 1024)}k` : '';
           process.stdout.write(
-            `${String(status).padEnd(4)} ${String(e.method || '').padEnd(6)} ${String(e.resourceType || '').padEnd(10)} ${size.padEnd(6)} ${clip(e.url, 120)}  ${e.requestId}\n`,
+            `${String(status).padEnd(4)} ${String(e.method || '').padEnd(6)} ${String(e.resourceType || '').padEnd(10)} ${size.padEnd(6)} ${clip(e.url, 150)}\n`,
           );
         }
         process.stdout.write(`(${d.count} requests)\n`);
@@ -921,33 +892,6 @@ async function main() {
       emit(flags, data, (d) => {
         process.stdout.write(d.body + '\n');
         if (d.base64Encoded) process.stdout.write('(base64 encoded)\n');
-      });
-      return;
-    }
-
-    case 'route': {
-      const action = (pos[0] || 'list').toLowerCase();
-      const route = {};
-      if (action === 'add') {
-        const pattern = pos[1] || flags.pattern;
-        if (!pattern) throw new Error('route add needs a pattern, e.g. "*api/data*"');
-        route.pattern = pattern;
-        route.status = flags.status !== undefined ? Number(flags.status) : 200;
-        route.contentType = flags['content-type'] || 'application/json';
-        route.abort = Boolean(flags.abort);
-        if (flags['body-file']) route.body = fs.readFileSync(flags['body-file'], 'utf8');
-        else if (flags.body !== undefined) route.body = String(flags.body);
-        if (flags.headers) route.headers = JSON.parse(String(flags.headers));
-      }
-      const data = await call('/route', { tab: flags.tab, action, route }, flags);
-      emit(flags, data, (d) => {
-        const list = d.routes || [];
-        for (const item of list) {
-          process.stdout.write(
-            `${item.abort ? 'abort' : `status=${item.status || 200}`}  ${item.pattern}  ${item.contentType || ''}\n`,
-          );
-        }
-        process.stdout.write(`(${list.length} routes, interception ${d.enabled ? 'on' : 'off'})\n`);
       });
       return;
     }
@@ -1005,7 +949,6 @@ async function main() {
         action,
         key,
         value,
-        force: Boolean(flags.force),
       }, flags);
       emit(flags, data, (d) => {
         if (['set', 'remove', 'clear'].includes(action)) process.stdout.write('ok\n');
@@ -1013,33 +956,6 @@ async function main() {
         else process.stdout.write(JSON.stringify(d.value, null, 2) + '\n');
       });
       return;
-    }
-
-    case 'state': {
-      const action = (pos[0] || 'save').toLowerCase();
-      const file = pos[1] || flags.file;
-      if (!file) throw new Error('state needs a file path, e.g. "dshedge state save auth.json"');
-      const resolved = path.resolve(file);
-      if (path.resolve(resolved) === path.resolve(STATE_FILE)) {
-        throw new Error('refusing to overwrite the bridge state file; choose another path');
-      }
-      if (action === 'save') {
-        const data = await call('/state', { tab: flags.tab, action: 'save' }, flags);
-        fs.mkdirSync(path.dirname(resolved), { recursive: true });
-        fs.writeFileSync(resolved, JSON.stringify(data, null, 2));
-        emit(flags, { ok: true, path: resolved, cookies: data.cookies.length, localStorage: Object.keys(data.localStorage).length }, (d) => {
-          process.stdout.write(`${d.path}\n${d.cookies} cookies, ${d.localStorage} localStorage keys\n`);
-        });
-        return;
-      }
-      if (action === 'load') {
-        if (!fs.existsSync(resolved)) throw new Error(`state file not found: ${resolved}`);
-        const state = JSON.parse(fs.readFileSync(resolved, 'utf8'));
-        const data = await call('/state', { tab: flags.tab, action: 'load', state }, flags);
-        emit(flags, data, (d) => process.stdout.write(`loaded ${d.cookies} cookies, ${d.localStorage} localStorage keys\n`));
-        return;
-      }
-      throw new Error('state needs save or load');
     }
 
     case 'upload': {
@@ -1063,11 +979,9 @@ async function main() {
     }
 
     case 'dialog': {
-      const wantsAction = Boolean(flags.accept || flags.dismiss);
       const data = await call('/dialog', {
         tab: flags.tab,
-        accept: wantsAction ? Boolean(flags.accept) : undefined,
-        dismiss: flags.dismiss ? true : undefined,
+        accept: Boolean(flags.accept),
         promptText: flags.text || flags.prompt,
         policy: flags.policy,
       }, flags);
@@ -1110,7 +1024,7 @@ async function main() {
         tab: flags.tab === 'browser' ? 'browser' : flags.tab,
         method: pos[0],
         params,
-        sessionId: flags['cdp-session'],
+        sessionId: flags.session,
         timeout: Number(flags.timeout || 120000),
       }, flags);
       emit(flags, data, (d) => process.stdout.write(JSON.stringify(d.result, null, 2) + '\n'));
@@ -1139,9 +1053,7 @@ async function main() {
     }
 
     case 'profile': {
-      const st = readState();
-      const h = st?.port ? await health(st.port) : null;
-      const profile = st?.profile || h?.profile || path.join(DATA_DIR, 'edge-profile');
+      const profile = path.join(DATA_DIR, 'edge-profile');
       emit(flags, { profile, exists: fs.existsSync(profile) }, (d) => {
         process.stdout.write(d.profile + '\n');
         if (flags.open) openPath(d.profile);
@@ -1150,7 +1062,7 @@ async function main() {
     }
 
     case 'version': {
-      process.stdout.write(`dshedge ${VERSION}\n`);
+      process.stdout.write('dshedge 1.3.0\n');
       return;
     }
 
