@@ -1358,7 +1358,7 @@ export class PageSession {
     throw err;
   }
 
-  async #callOn(objectId, functionDeclaration, timeout = 10000) {
+  async #callOn(objectId, functionDeclaration, timeout = 30000) {
     return this.cdp.send(
       'Runtime.callFunctionOn',
       {
