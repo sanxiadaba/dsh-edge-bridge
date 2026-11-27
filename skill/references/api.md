@@ -106,8 +106,9 @@ A uid is valid until the top-level document changes. A missing/stale uid returns
 | `pdf [path] [--landscape]` | `Page.printToPDF` |
 
 Actionability checks, in order: visible → stable for two frames → hit-tested at the
-action point → enabled → editable (for `type`). Failures use `NOT_VISIBLE`,
-`NOT_STABLE`, `OBSCURED`, `DISABLED` or `NOT_EDITABLE`.
+action point → enabled → editable (for `type`). The same gate applies to uid refs and
+to selectors; there is no selector bypass. Failures use `NOT_VISIBLE`, `NOT_STABLE`,
+`OBSCURED`, `DISABLED` or `NOT_EDITABLE`.
 
 Acting commands return:
 
@@ -263,18 +264,18 @@ non-negative numbers.
 
 | Tool | Purpose |
 | --- | --- |
-| `browser_snapshot` | AX tree with uid refs; `depth`, `maxNodes`, `boxes`, `find` |
-| `browser_click` | `uid` or selector; `force`, `includeSnapshot` |
+| `browser_snapshot` | AX tree with uid refs; `depth`, `maxNodes`, `boxes`, `find`, `live` |
+| `browser_click` | `uid` or selector; `force`, `includeSnapshot`, `live` |
 | `browser_type` | `uid` or selector; `clear`, `submit` |
 | `browser_navigate` | URL; returns changed state |
 | `browser_tabs` | `action: list\|new\|close\|activate`, `live` |
-| `browser_screenshot` | file/fullPage/selector/format/quality |
-| `browser_evaluate` | expression, optional frame |
-| `browser_wait` | selector or `fn` |
-| `browser_console` | clear/level/filter |
-| `browser_network` | filter/failedOnly/clear |
-| `browser_network_body` | requestId |
-| `browser_cdp` | raw method/params |
+| `browser_screenshot` | file/fullPage/selector/format/quality, `live` |
+| `browser_evaluate` | expression, optional frame, `live` |
+| `browser_wait` | selector or `fn`, `live` |
+| `browser_console` | clear/level/filter, `live` |
+| `browser_network` | filter/failedOnly/clear, `live` |
+| `browser_network_body` | requestId, `live` |
+| `browser_cdp` | raw method/params, `live` |
 
 ## Limitations
 

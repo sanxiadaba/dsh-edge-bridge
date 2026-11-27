@@ -67,7 +67,7 @@ and HTTP API were redesigned around snapshots, refs and sessions.
 
 ### Tests
 
-- 39 scenarios across integration, MCP, sessions, network routes and storage state.
+- 41 scenarios across integration, MCP, sessions, network routes and storage state.
 - Fixed three assertions that could pass without exercising the feature (activate,
   concurrent cold start, bridge restart).
 - Crash recovery, delayed new tabs and background-tab uid actions are covered.
@@ -98,5 +98,6 @@ and HTTP API were redesigned around snapshots, refs and sessions.
 - Initial public release: zero-dependency CDP bridge with daily and automation
   profiles, tabs, DOM/input, screenshots/PDF, console/network, cookies/storage,
   dialogs, downloads and raw CDP.
+
 
 
