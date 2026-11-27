@@ -71,8 +71,8 @@ const consolePage = page(
 
 const slow = page(
   'Slow Fixture',
-  `<div id="slow">waiting</div>
-   <script>setTimeout(() => { document.getElementById('slow').textContent = 'done'; document.body.dataset.ready = '1'; }, 700);</script>`,
+  `<div id="slot">waiting</div>
+   <script>setTimeout(() => { const d = document.getElementById('slot'); d.id = 'slow'; d.textContent = 'done'; document.body.dataset.ready = '1'; }, 700);</script>`,
 );
 
 const upload = page(

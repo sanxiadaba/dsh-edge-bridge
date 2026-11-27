@@ -224,7 +224,9 @@ test('screenshot and PDF produce valid files', { timeout: 90000 }, () => {
   assert.equal(fs.readFileSync(full).subarray(1, 4).toString(), 'PNG');
   const pdf = path.join(harness.temp, 'page.pdf');
   runOk(['pdf', pdf], env());
-  assert.equal(fs.readFileSync(pdf).subarray(0, 4).toString(), '%PDF');
+  const pdfBytes = fs.readFileSync(pdf);
+  assert.equal(pdfBytes.subarray(0, 4).toString(), '%PDF');
+  assert.ok(pdfBytes.length > 1000, `pdf has content (${pdfBytes.length} bytes)`);
 });
 
 test('JPEG format and emulation state survive a full-page screenshot', { timeout: 90000 }, () => {
@@ -237,6 +239,13 @@ test('JPEG format and emulation state survive a full-page screenshot', { timeout
   assert.equal(evalJs(env(), 'innerWidth').value, 390);
   runOk(['emulate', '--reset'], env());
   assert.notEqual(evalJs(env(), 'innerWidth').value, 390);
+  runOk(['emulate', '--ua', 'DSH-Test-Agent/9'], env());
+  assert.match(evalJs(env(), 'navigator.userAgent').value, /DSH-Test-Agent\/9/);
+  runOk(['emulate', '--reset'], env());
+  assert.doesNotMatch(evalJs(env(), 'navigator.userAgent').value, /DSH-Test-Agent\/9/);
+  const bad = runCli(['emulate', '--width', '800'], env(), { timeout: 30000 });
+  assert.notEqual(bad.code, 0);
+  assert.match(bad.stderr, /both width and height/);
 });
 
 test('tall pages are capped at 16384px', { timeout: 90000 }, () => {
@@ -245,7 +254,7 @@ test('tall pages are capped at 16384px', { timeout: 90000 }, () => {
   const shot = runOk(['shot', out, '--full'], env(), { timeout: 90000 }).json;
   assert.ok(fs.existsSync(out));
   assert.match(String(shot.warning || ''), /16384/);
-  if (shot.height !== undefined) assert.ok(shot.height <= 16384);
+  assert.equal(shot.height, 16384);
 });
 
 test('console, network and response body capture', { timeout: 90000 }, () => {
@@ -477,6 +486,9 @@ test('snapshot exposes uid refs and actions resolve through them', { timeout: 90
   const uid = /\[uid=(e\d+)\]/.exec(buttonLine)?.[1];
   assert.ok(uid, `button line has a uid: ${buttonLine}`);
   assert.match(buttonLine, /\[box=/);
+  const capped = runOk(['snapshot', '--tab', tab, '--max-nodes', '2'], env()).json;
+  assert.equal(capped.nodes, 2);
+  assert.equal(capped.truncated, true);
   runOk(['click', '--tab', tab, '--uid', uid], env());
   assert.equal(text('#out', tab), 'clicked');
 

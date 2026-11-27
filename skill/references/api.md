@@ -101,7 +101,7 @@ A uid is valid until the top-level document changes. A missing/stale uid returns
 | `press "<combo>"` | `Control+a`, `Shift+Tab`, `Enter`, `F5`, `Shift+1` |
 | `scroll [--dy 600] [--selector s] [--uid eN]` | Wheel event |
 | `wait <sel>` / `--fn "<expr>"` | Poll until truthy; selector or expression/function |
-| `upload <selector> <file...>` | `DOM.setFileInputFiles` |
+| `upload <selector> <file...>` | Set files; CSS, text=, xpath= and shadow selectors |
 | `shot [path] [--full] [--selector s] [--format png\|jpeg] [--quality n]` | Screenshot |
 | `pdf [path] [--landscape]` | `Page.printToPDF` |
 
@@ -149,6 +149,7 @@ dshedge state load C:\temp\auth.json [--tab t]
 Exports cookies for the current URL and localStorage for the current origin.
 Imports both. It refuses to overwrite the bridge's own `state.json`. The file contains
 plaintext cookie values; treat it as a secret. sessionStorage/IndexedDB are excluded.
+`state save` creates missing parent directories.
 
 ## HTTP API
 
@@ -238,7 +239,10 @@ element's root node, so shadow DOM coverage checks work.
 
 Default is `dismiss`: a dialog never blocks the bridge, and the action result carries
 `changed.dialog`. `manual` leaves it pending; page commands then fail until
-`dshedge dialog --accept|--dismiss`. `accept` auto-accepts every dialog.
+`dshedge dialog --accept|--dismiss`. `accept` auto-accepts every dialog. A bare
+`dshedge dialog` is read-only: it reports the pending dialog without dismissing it.
+`window` accepts only `maximize`, `minimize`, `fullscreen` or `normal`; bounds must be
+non-negative numbers.
 
 ## Files and logs
 

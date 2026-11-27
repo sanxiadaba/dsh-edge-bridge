@@ -14,6 +14,7 @@ const HOME = os.homedir();
 const DATA_DIR = process.env.DSH_EDGE_DATA || path.join(HOME, '.dsh', 'browser');
 const STATE_FILE = path.join(DATA_DIR, 'state.json');
 const DEFAULT_PORT = Number(process.env.DSH_EDGE_BRIDGE_PORT || 9333);
+const VERSION = '2.0.0';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const BOOL_FLAGS = new Set([
@@ -21,7 +22,6 @@ const BOOL_FLAGS = new Set([
   'full',
   'clear',
   'headless',
-  'new',
   'edge',
   'all',
   'open',
@@ -32,10 +32,8 @@ const BOOL_FLAGS = new Set([
   'http-only',
   'secure',
   'no-wait',
-  'outer',
   'failed-only',
   'help',
-  'verbose',
   'force',
   'submit',
   'inner',
@@ -124,7 +122,17 @@ async function health(port) {
 
 async function ensureBridge() {
   const state = readState();
-  if (state?.port && (await health(state.port))) return state;
+  if (state?.port) {
+    const healthInfo = await health(state.port);
+    if (healthInfo) {
+      if (healthInfo.version && healthInfo.version !== VERSION) {
+        process.stderr.write(
+          `warning: bridge is ${healthInfo.version}, CLI is ${VERSION}; run "dshedge stop" then retry\n`,
+        );
+      }
+      return state;
+    }
+  }
 
   const child = spawn(process.execPath, [BRIDGE, '--serve'], {
     detached: true,
@@ -210,24 +218,26 @@ function printTabs(tabs) {
 function openPath(target) {
   try {
     spawn('explorer.exe', [target], { detached: true, stdio: 'ignore' }).unref();
-  } catch {
-    /* ignore */
+  } catch (err) {
+    process.stderr.write(`warning: could not open ${target}: ${err.message}\n`);
   }
 }
 
 function openUrl(url) {
   try {
     spawn('cmd.exe', ['/c', 'start', '', url], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
-  } catch {
-    /* ignore */
+  } catch (err) {
+    process.stderr.write(`warning: could not open ${url}: ${err.message}\n`);
   }
 }
 
 function killAutomationEdge() {
   const profile = path.join(DATA_DIR, 'edge-profile');
+  const needle = profile.replace(/'/g, "''");
   const script =
+    `$needle='${needle}'; ` +
     'Get-CimInstance Win32_Process -Filter "Name=\'msedge.exe\'" | ' +
-    `Where-Object { $_.CommandLine -like '*${profile.replace(/'/g, "''")}*' } | ` +
+    'Where-Object { $_.CommandLine -and $_.CommandLine.ToLower().Contains($needle.ToLower()) } | ' +
     'ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }';
   try {
     execFileSync('powershell.exe', ['-NoProfile', '-Command', script], {
@@ -413,6 +423,18 @@ async function main() {
         }
       } catch {
         if (closeEdge) killAutomationEdge();
+        // If the port still answers with this pid, the daemon is alive even
+        // though /shutdown failed; don't declare it stale.
+        const live = await health(state.port);
+        if (live?.pid === state.pid) {
+          try {
+            process.kill(state.pid);
+            process.stdout.write('bridge process killed\n');
+          } catch {
+            process.stdout.write('bridge was not running\n');
+          }
+          return;
+        }
         if (!Number.isInteger(Number(state.pid)) || !pidIsBridge(state.pid)) {
           process.stdout.write('bridge is not running (stale state)\n');
           return;
@@ -443,11 +465,11 @@ async function main() {
         );
         process.stdout.write(`automation edge: ${d.health.edge || 'not connected'}\n`);
         process.stdout.write(`automation profile: ${d.state?.profile || d.health.profile || path.join(DATA_DIR, 'edge-profile')}\n`);
-        process.stdout.write(`automation tabs: ${d.health.tabs}\n`);
+        process.stdout.write(`attached pages: ${d.health.tabs}\n`);
         const live = d.health.live;
         if (live) {
           process.stdout.write(
-            `live: ${live.connected ? 'connected' : 'disconnected'}  cdp=127.0.0.1:${live.port}  profile=${live.profile}\n`,
+            `live: ${live.connected ? 'connected' : 'disconnected'}  cdp=127.0.0.1:${live.port}  profile=${path.join(DATA_DIR, 'edge-daily')}\n`,
           );
           if (!live.connected) process.stdout.write('  run: dshedge live ensure\n');
         }
@@ -471,17 +493,6 @@ async function main() {
       return;
     }
 
-    case 'live-wait': {
-      const data = await call('/live/ensure', {}, flags);
-      const tabs = await call('/tabs', { live: true }, flags);
-      emit(flags, { ...data, tabs: tabs.tabs }, (d) => {
-        process.stdout.write(`daily Edge: connected  cdp=127.0.0.1:${d.cdpPort}\n`);
-        printTabs(d.tabs);
-      });
-      return;
-    }
-
-    case 'live-auto-install':
     case 'live-ensure': {
       if (!flags.json) process.stdout.write('ensuring the daily Edge profile has CDP...\n');
       const data = await call('/live/ensure', {}, flags);
@@ -1064,7 +1075,7 @@ async function main() {
     }
 
     case 'version': {
-      process.stdout.write('dshedge 2.0.0\n');
+      process.stdout.write(`dshedge ${VERSION}\n`);
       return;
     }
 

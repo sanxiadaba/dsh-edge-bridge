@@ -618,7 +618,12 @@ class Browser {
     if (action === 'maximize') bounds = { windowState: 'maximized' };
     else if (action === 'minimize') bounds = { windowState: 'minimized' };
     else if (action === 'fullscreen') bounds = { windowState: 'fullscreen' };
-    else {
+    else if (action === undefined || action === 'normal') {
+      for (const [name, value] of Object.entries({ left, top, width, height })) {
+        if (value !== undefined && (!Number.isFinite(value) || value < 0)) {
+          throw new Error(`window ${name} must be a non-negative number`);
+        }
+      }
       // Edge ignores width/height when they are sent together with windowState.
       await this.browserCdp.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'normal' } });
       const geo = {};
@@ -632,6 +637,8 @@ class Browser {
       await sleep(150);
       const after = await this.browserCdp.send('Browser.getWindowBounds', { windowId }).catch(() => null);
       return { tab: page.id, windowId, bounds: after?.bounds || { windowState: 'normal' } };
+    } else {
+      throw new Error(`unknown window action: ${action} (use maximize, minimize, fullscreen, normal)`);
     }
     await this.browserCdp.send('Browser.setWindowBounds', { windowId, bounds });
     await sleep(150);
@@ -809,18 +816,21 @@ const routes = {
   },
 
   '/live/restart': async () => {
+    const before = await cdpVersion(LIVE_CDP_PORT).catch(() => null);
     killProcessesUsingProfile(DAILY_PROFILE);
-    await sleep(1500);
-    for (const page of liveBrowser.pages.values()) page.dispose();
-    liveBrowser.pages.clear();
-    liveBrowser.activeId = null;
-    try {
-      liveBrowser.browserCdp?.close();
-    } catch {
-      /* ignore */
+    const deadline = Date.now() + 15000;
+    while (Date.now() < deadline) {
+      if (!(await cdpVersion(LIVE_CDP_PORT).catch(() => null))) break;
+      await sleep(250);
     }
-    liveBrowser.browserCdp = null;
-    await liveBrowser.ensure();
+    if (await cdpVersion(LIVE_CDP_PORT).catch(() => null)) {
+      throw new Error('daily Edge still owns its CDP port after the stop attempt; close it and retry');
+    }
+    liveBrowser.reset();
+    const version = await liveBrowser.ensure();
+    if (before?.webSocketDebuggerUrl && version?.webSocketDebuggerUrl === before.webSocketDebuggerUrl) {
+      throw new Error('daily Edge did not restart (same debugger endpoint)');
+    }
     const tabs = await liveBrowser.list();
     return { ok: true, connected: true, restarted: true, profile: DAILY_PROFILE, cdpPort: LIVE_CDP_PORT, tabs };
   },
@@ -911,12 +921,13 @@ const routes = {
     const target = body.live ? liveBrowser : browser;
     if (!target.browserCdp?.connected) await target.ensure();
     if (!body.action) return { ok: true, ...(await target.window(body.tab)) };
+    const num = (value) => (value === undefined || value === null ? undefined : Number(value));
     const result = await target.setWindow(body.tab, {
       action: body.action,
-      left: Number(body.left),
-      top: Number(body.top),
-      width: Number(body.width),
-      height: Number(body.height),
+      left: num(body.left),
+      top: num(body.top),
+      width: num(body.width),
+      height: num(body.height),
     });
     return { ok: true, ...result };
   },

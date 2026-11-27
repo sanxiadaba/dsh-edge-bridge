@@ -1438,10 +1438,20 @@ export class PageSession {
     for (const f of resolved) {
       if (!fs.existsSync(f)) throw new Error(`file not found: ${f}`);
     }
-    const { root } = await this.cdp.send('DOM.getDocument', { depth: 0 });
-    const { nodeId } = await this.cdp.send('DOM.querySelector', { nodeId: root.nodeId, selector });
-    if (!nodeId) throw new Error(`file input not found: ${selector}`);
-    await this.cdp.send('DOM.setFileInputFiles', { files: resolved, nodeId });
+    // Resolve the element in page context so text=/xpath=/shadow selectors work
+    // the same way they do for click and friends.
+    const evaluated = await this.cdp.send('Runtime.evaluate', {
+      expression: selectorExpression(selector),
+      returnByValue: false,
+      userGesture: true,
+    });
+    const objectId = evaluated.result?.objectId;
+    if (!objectId) throw new Error(`file input not found: ${selector}`);
+    try {
+      await this.cdp.send('DOM.setFileInputFiles', { files: resolved, objectId });
+    } finally {
+      await this.cdp.send('Runtime.releaseObject', { objectId }).catch(() => {});
+    }
     return { ok: true, tab: this.id, selector, files: resolved };
   }
 
