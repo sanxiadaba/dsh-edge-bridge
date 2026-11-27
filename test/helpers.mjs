@@ -41,7 +41,15 @@ export async function startFixtureProcess() {
   let out = '';
   let err = '';
   const port = await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`fixture server did not start: ${err || out}`)), 15000);
+    const fail = (err) => {
+      try {
+        child.kill();
+      } catch {
+        /* ignore */
+      }
+      reject(err);
+    };
+    const timer = setTimeout(() => fail(new Error(`fixture server did not start: ${err || out}`)), 15000);
     child.stdout.on('data', (chunk) => {
       out += chunk.toString();
       const match = out.match(/PORT=(\d+)/);
@@ -55,7 +63,7 @@ export async function startFixtureProcess() {
     });
     child.on('exit', (code) => {
       clearTimeout(timer);
-      reject(new Error(`fixture server exited (${code}): ${err || out}`));
+      fail(new Error(`fixture server exited (${code}): ${err || out}`));
     });
   });
   return {
@@ -88,7 +96,7 @@ export async function createHarness() {
   return { temp, env };
 }
 
-export function runCli(args, env, { timeout = 120000, json = true } = {}) {
+export function runCli(args, env, { timeout = 60000, json = true } = {}) {
   const argv = [cli, ...args];
   if (json) argv.push('--json');
   const started = Date.now();
@@ -125,6 +133,9 @@ export function runOk(args, env, opts) {
       `dshedge ${args.join(' ')} failed (${res.code}) in ${res.ms}ms\nstdout: ${res.stdout}\nstderr: ${res.stderr}`,
     );
   }
+  if ((!opts || opts.json !== false) && res.json === null) {
+    throw new Error(`dshedge ${args.join(' ')} exited 0 but did not print JSON:\n${res.stdout}\n${res.stderr}`);
+  }
   return res;
 }
 
@@ -142,7 +153,8 @@ export function runCliAsync(args, env, { timeout = 120000 } = {}) {
         } catch {
           /* leave null */
         }
-        resolve({ code: err?.code ?? 0, stdout: stdout || '', stderr: stderr || '', json });
+        const code = err ? (err.killed ? -1 : typeof err.code === 'number' ? err.code : 1) : 0;
+        resolve({ code, stdout: stdout || '', stderr: stderr || '', json });
       },
     );
   });

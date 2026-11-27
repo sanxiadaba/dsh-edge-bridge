@@ -181,6 +181,15 @@ test('link click and form submission navigate correctly', { timeout: 90000 }, ()
   assert.match(text('#query'), /q=abc/);
 });
 
+test('same-document history entries navigate without timing out', { timeout: 60000 }, () => {
+  openPage(env(), `${base()}/basic`);
+  evalJs(env(), "history.pushState({n:1}, '', location.href); history.pushState({n:2}, '', location.href); true");
+  const back = runOk(['back', '--timeout', '3000'], env()).json;
+  assert.ok(back.url.endsWith('/basic'));
+  const forward = runOk(['forward', '--timeout', '3000'], env()).json;
+  assert.ok(forward.url.endsWith('/basic'));
+});
+
 test('slow navigation waits for the new document', { timeout: 60000 }, () => {
   openPage(env(), `${base()}/basic`);
   const started = Date.now();
@@ -241,7 +250,7 @@ test('tall pages are capped at 16384px', { timeout: 90000 }, () => {
 
 test('console, network and response body capture', { timeout: 90000 }, () => {
   openPage(env(), `${base()}/console`);
-  runOk(['wait', '#api'], env());
+  runOk(['wait', '--fn', "document.querySelector('#api').textContent === 'fixture-api'"], env());
   assert.equal(text('#api'), 'fixture-api');
   const logs = runOk(['console'], env()).json.entries;
   assert.ok(logs.some((e) => String(e.text).includes('fixture-log')));
@@ -305,10 +314,23 @@ test('window bounds and maximize/restore', { timeout: 60000 }, (t) => {
 test('default dialog policy dismisses alerts and confirms', { timeout: 60000 }, () => {
   openPage(env(), `${base()}/dialog`);
   runOk(['click', '#alert'], env());
+  runOk(['wait', '--fn', 'window.__alerted === 1'], env());
   const dialog = runOk(['dialog'], env()).json;
   assert.equal(dialog.dialog, null);
   runOk(['click', '#confirm'], env());
   assert.equal(evalJs(env(), 'window.__confirmResult').value, false);
+});
+
+test('manual dialog policy exposes and answers a prompt', { timeout: 90000 }, () => {
+  openPage(env(), `${base()}/dialog`);
+  runOk(['dialog-policy', 'manual'], env());
+  runOk(['click', '#prompt'], env());
+  const pending = runOk(['dialog'], env()).json.dialog;
+  assert.equal(pending?.type, 'prompt');
+  runOk(['dialog', '--accept', '--text', 'hello'], env());
+  runOk(['wait', '--fn', 'window.__promptResult !== null'], env());
+  assert.equal(evalJs(env(), 'window.__promptResult').value, 'hello');
+  runOk(['dialog-policy', 'dismiss'], env());
 });
 
 test('file upload sets the input files', { timeout: 60000 }, () => {
@@ -344,6 +366,8 @@ test('live profile is isolated and controllable', { timeout: 120000 }, (t) => {
   if (headless) return t.skip('live mode opens a visible daily Edge; run the local suite without DSH_TEST_HEADLESS');
   const before = runOk(['live', 'status'], env()).json;
   assert.equal(before.connected, false);
+  // The destructive ensure must not run until isolation is proven.
+  assert.equal(before.profile, path.join(harness.temp, 'edge-daily'));
   const ensured = runOk(['live', 'ensure'], env(), { timeout: 120000 }).json;
   assert.equal(ensured.profile, path.join(harness.temp, 'edge-daily'));
   assert.equal(ensured.cdpPort, Number(env().DSH_EDGE_LIVE_CDP_PORT));

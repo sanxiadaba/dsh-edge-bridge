@@ -170,7 +170,7 @@ async function call(pathname, body = {}, flags = {}) {
     body.live = true;
   }
   const state = await ensureBridge();
-  return rawCall(state, pathname, body, Number(flags.timeout || 180000));
+  return rawCall(state, pathname, body, Number(flags.timeout || 180000) + 5000);
 }
 
 function emit(flags, data, human) {
@@ -977,9 +977,11 @@ async function main() {
     }
 
     case 'dialog': {
+      const wantsAction = Boolean(flags.accept || flags.dismiss);
       const data = await call('/dialog', {
         tab: flags.tab,
-        accept: Boolean(flags.accept),
+        accept: wantsAction ? Boolean(flags.accept) : undefined,
+        dismiss: flags.dismiss ? true : undefined,
         promptText: flags.text || flags.prompt,
         policy: flags.policy,
       }, flags);

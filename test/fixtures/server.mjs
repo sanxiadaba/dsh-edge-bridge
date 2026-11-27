@@ -51,8 +51,9 @@ const form = page(
 
 const dialog = page(
   'Dialog Fixture',
-  `<button id="alert" onclick="alert('hello-dialog')">Alert</button>
+  `<button id="alert" onclick="alert('hello-dialog'); window.__alerted=1">Alert</button>
    <button id="confirm" onclick="window.__confirmResult = confirm('sure?')">Confirm</button>
+   <button id="prompt" onclick="window.__promptResult = prompt('name?', 'default')">Prompt</button>
    <div id="result"></div>`,
 );
 

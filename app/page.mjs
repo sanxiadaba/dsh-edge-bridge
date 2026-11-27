@@ -404,7 +404,9 @@ export class PageSession {
         if (frame.id) this.frameContexts.delete(frame.id);
         if (!frame.parentId) {
           this.url = frame.url || this.url;
-          if (frame.name) this.title = frame.name;
+          // frame.name is the window/iframe name, not document.title; refresh
+          // lazily when an observation actually needs the title.
+          this.title = '';
           // A new top-level document invalidates every element ref.
           this.refs.beginDocument();
         }
@@ -624,6 +626,21 @@ export class PageSession {
     await sleep(ms);
   }
 
+  async refreshLocation() {
+    try {
+      const live = await this.evaluate('({ url: location.href, title: document.title })', {
+        awaitPromise: false,
+        timeout: 3000,
+      });
+      if (live) {
+        this.url = live.url || this.url;
+        this.title = live.title || '';
+      }
+    } catch {
+      /* the page may be navigating */
+    }
+  }
+
   async setRoutes(routes = []) {
     this.routes = Array.isArray(routes) ? routes.slice() : [];
     if (this.routes.length && !this.fetchEnabled) {
@@ -730,10 +747,19 @@ export class PageSession {
     if (!entry) throw new Error(delta < 0 ? 'no previous history entry' : 'no next history entry');
     const before = wait ? await this.documentInfo().catch(() => null) : null;
     await this.cdp.send('Page.navigateToHistoryEntry', { entryId: entry.id });
-    if (wait) await this.waitForDocumentChange(before, timeout);
+    if (wait) {
+      try {
+        await this.waitForDocumentChange(before, timeout);
+      } catch (err) {
+        // Same-document history entries (pushState to the same href) change
+        // the history index but not timeOrigin; accept that as success.
+        const after = await this.cdp.send('Page.getNavigationHistory').catch(() => null);
+        if (!after || after.currentIndex !== index) throw err;
+        await sleep(150);
+      }
+    }
     await sleep(50);
-    this.url = (await this.evaluate('location.href', { awaitPromise: false }).catch(() => entry.url)) || entry.url;
-    this.title = (await this.getTitle().catch(() => entry.title)) || entry.title || '';
+    await this.refreshLocation();
     return { tab: this.id, url: this.url, title: this.title, index, entries: h.entries.length };
   }
 
@@ -999,6 +1025,7 @@ export class PageSession {
 
   async screenshot({ file, fullPage = false, format = 'png', quality, selector, clip } = {}) {
     this.assertNoDialog();
+    await this.refreshLocation();
     let width;
     let height;
     let warning;
@@ -1173,6 +1200,7 @@ export class PageSession {
 
   async snapshot({ maxNodes = 4000, depth = Infinity, boxes = false, find, frame } = {}) {
     this.assertNoDialog();
+    await this.refreshLocation();
     let frameId;
     if (frame) frameId = (await this.resolveFrame(frame)).id;
     const res = await this.cdp.send('Accessibility.getFullAXTree', frameId ? { frameId } : {}, { timeout: 60000 });
@@ -1431,15 +1459,19 @@ export class PageSession {
     return { ok: true, tab: this.id, path: outPath, bytes: buf.length };
   }
 
-  async dialog({ accept = false, promptText } = {}) {
+  async dialog({ accept, promptText, dismiss } = {}) {
     if (!this.pendingDialog) return { ok: true, tab: this.id, dialog: null };
     const dialog = this.pendingDialog;
+    // A bare `dialog` is a read: it must not dismiss the dialog it reports.
+    if (accept === undefined && dismiss === undefined && promptText === undefined) {
+      return { ok: true, tab: this.id, dialog };
+    }
     await this.cdp.send('Page.handleJavaScriptDialog', {
-      accept: Boolean(accept),
+      accept: dismiss ? false : Boolean(accept),
       promptText: promptText ?? dialog.defaultPrompt ?? '',
     });
     this.pendingDialog = null;
-    return { ok: true, tab: this.id, dialog };
+    return { ok: true, tab: this.id, dialog, handled: true, accepted: !dismiss && Boolean(accept) };
   }
 
   async emulate({ offline, latency, downloadKbps, uploadKbps, width, height, deviceScaleFactor, mobile, userAgent, reset } = {}) {
