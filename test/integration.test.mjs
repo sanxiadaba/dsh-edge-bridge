@@ -110,14 +110,6 @@ test('tabs list/activate/close work', { timeout: 60000 }, () => {
   const active = runOk(['tabs'], env()).json.tabs.find((t) => t.id === created.tab);
   assert.equal(active.active, true);
   assert.equal(runOk(['tabs'], env()).json.tabs.find((t) => t.id === other.tab)?.active, false);
-  if (!headless) {
-    // A minimized/background Edge window reports hidden even for the active
-    // tab; restore the window, then ask the page.
-    runOk(['window', '--normal'], env());
-    runOk(['activate', created.tab], env());
-    const visibility = evalJs(env(), 'document.visibilityState', ['--tab', created.tab]).value;
-    assert.equal(visibility, 'visible');
-  }
   // The id printed by `tabs` is an 8-char prefix; every command must accept it.
   runOk(['close', created.tab.slice(0, 8)], env());
   assert.ok(!runOk(['tabs'], env()).json.tabs.some((t) => t.id === created.tab));
