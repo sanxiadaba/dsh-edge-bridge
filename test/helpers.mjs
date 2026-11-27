@@ -192,6 +192,29 @@ export function killProfile(profileDir) {
   }
 }
 
+// Count the msedge browser processes that own a given DevTools port. Chromium
+// children inherit the flag, so exclude anything with a --type= switch; what
+// remains is the browser process (one per user-data-dir).
+export function edgeDebugPortPids(port) {
+  const script =
+    'Get-CimInstance Win32_Process -Filter "Name=\'msedge.exe\'" | ' +
+    `Where-Object { $_.CommandLine -and $_.CommandLine.Contains('--remote-debugging-port=${Number(port)}') -and -not $_.CommandLine.Contains('--type=') } | ` +
+    'Select-Object -ExpandProperty ProcessId';
+  try {
+    const out = execFileSync('powershell.exe', ['-NoProfile', '-Command', script], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 15000,
+    });
+    return out
+      .split(/\r?\n/)
+      .map((line) => Number(line.trim()))
+      .filter((pid) => Number.isInteger(pid) && pid > 0);
+  } catch {
+    return [];
+  }
+}
+
 function pidCommandLine(pid) {
   const script = `(Get-CimInstance Win32_Process -Filter "ProcessId=${Number(pid)}" -ErrorAction SilentlyContinue).CommandLine`;
   try {

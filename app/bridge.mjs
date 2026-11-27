@@ -37,6 +37,10 @@ const stateToken = crypto.randomBytes(24).toString('hex');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+function isInternalTargetUrl(url) {
+  return /^(edge|chrome|devtools|chrome-extension|extension):/i.test(String(url || ''));
+}
+
 for (const dir of [DATA_DIR, PROFILE_DIR, SHOTS_DIR, DOWNLOADS_DIR, LOG_DIR, EXT_DIR]) {
   fs.mkdirSync(dir, { recursive: true });
 }
@@ -199,7 +203,7 @@ async function ensureEdge({
     '--no-default-browser-check',
     '--noerrdialogs',
     '--disable-session-crashed-bubble',
-    ...(profileDir === DAILY_PROFILE ? [] : ['--disable-blink-features=AutomationControlled']),
+    ...(profileDir === DAILY_PROFILE ? [] : ['--disable-blink-features=AutomationControlled', '--disable-sync']),
     '--disable-background-timer-throttling',
     '--disable-renderer-backgrounding',
     '--disable-backgrounding-occluded-windows',
@@ -347,9 +351,17 @@ class Browser {
       return await fetchJson(`${this.cdpOrigin}/json/list`, 5000);
     } catch (err) {
       if (!ensure) throw new Error(`cannot list Edge targets: ${err.message}`);
-      // The browser socket can look alive for a moment after Edge is killed.
-      // Treat a failed target listing as proof of death and reconnect once.
-      log(`target listing failed (${err.message}); reconnecting to Edge`);
+      // A failed listing can be a transient hiccup on a busy machine. Only
+      // treat it as browser death when the version endpoint is also gone;
+      // resetting a live browser would orphan every attached page.
+      const version = await cdpVersion(this.cdpPort).catch(() => null);
+      if (version) {
+        await sleep(300);
+        return await fetchJson(`${this.cdpOrigin}/json/list`, 5000).catch((err2) => {
+          throw new Error(`cannot list Edge targets: ${err2.message}`);
+        });
+      }
+      log(`Edge is gone (${err.message}); reconnecting`);
       this.reset();
       await this.ensure();
       try {
@@ -441,7 +453,12 @@ class Browser {
     let target;
     const isDefault = ref === undefined || ref === null || ref === '' || ref === 'active';
     if (isDefault) {
-      target = targets.find((t) => t.id === this.activeId) || targets[0];
+      // Edge opens its own edge:// pages (first run, sync, restore) next to the
+      // page we asked for. A bare command should not land on those unless the
+      // caller explicitly selected one.
+      const active = targets.find((t) => t.id === this.activeId);
+      const navigable = targets.filter((t) => !isInternalTargetUrl(t.url));
+      target = active || navigable[0] || targets[0];
       if (!this.activeId) this.activeId = target.id;
     } else if (typeof ref === 'number' || /^\d+$/.test(String(ref))) {
       target = targets[Number(ref)];

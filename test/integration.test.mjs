@@ -7,6 +7,7 @@ import { startFixtureProcess } from './helpers.mjs';
 import {
   cleanup,
   createHarness,
+  edgeDebugPortPids,
   evalJs,
   killProfile,
   openPage,
@@ -73,6 +74,11 @@ test('tabs list/activate/close work', { timeout: 60000 }, () => {
   runOk(['activate', created.tab], env());
   const active = runOk(['tabs'], env()).json.tabs.find((t) => t.id === created.tab);
   assert.equal(active.active, true);
+  if (!headless) {
+    // The bridge's own flag is not evidence: ask the page whether it is visible.
+    const visibility = evalJs(env(), 'document.visibilityState', ['--tab', created.tab]).value;
+    assert.equal(visibility, 'visible');
+  }
   runOk(['close', created.tab], env());
   assert.ok(!runOk(['tabs'], env()).json.tabs.some((t) => t.id === created.tab));
 });
@@ -310,10 +316,15 @@ test('live profile is isolated and controllable', { timeout: 120000 }, (t) => {
 });
 
 test('bridge can restart while Edge keeps running', { timeout: 60000 }, () => {
+  const created = runOk(['new', `${base()}/page2`], env()).json;
   runCli(['stop'], env(), { json: false, timeout: 30000 });
   const started = runOk(['start'], env(), { timeout: 120000 }).json;
   assert.match(started.browser, /Edg\//);
-  assert.ok(runOk(['tabs'], env()).json.tabs.length > 0);
+  // A restart must not restart Edge: the very same target must survive.
+  const tabs = runOk(['tabs'], env()).json.tabs;
+  assert.ok(tabs.some((t) => t.id === created.tab), `tab ${created.tab} survived the bridge restart`);
+  assert.equal(evalJs(env(), 'document.title', ['--tab', created.tab]).value, 'Page Two');
+  runOk(['close', created.tab], env());
 });
 
 test('bad selectors and waits fail deterministically', { timeout: 60000 }, () => {
@@ -343,6 +354,9 @@ test('concurrent cold starts do not duplicate the browser session', { timeout: 1
   assert.equal(b.code, 0, b.stderr);
   assert.ok(a.json?.tab);
   assert.ok(b.json?.tab);
+  // Two commands must share one Edge browser, not leak a second one.
+  const pids = edgeDebugPortPids(Number(env().DSH_EDGE_CDP_PORT));
+  assert.equal(pids.length, 1, `expected one Edge browser on the CDP port, got ${pids.join(',')}`);
   runOk(['close', a.json.tab], env());
   runOk(['close', b.json.tab], env());
 });
