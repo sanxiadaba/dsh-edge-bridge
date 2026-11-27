@@ -779,7 +779,9 @@ async function main() {
     }
 
     case 'hover': {
-      if (!pos[0] && !flags.selector && !flags.uid) throw new Error('hover needs a selector, uid or --x/--y');
+      if (!pos[0] && !flags.selector && !flags.uid && flags.x === undefined && flags.y === undefined) {
+        throw new Error('hover needs a selector, uid or --x/--y');
+      }
       const data = await call('/hover', {
         tab: flags.tab,
         selector: pos[0] || flags.selector,
