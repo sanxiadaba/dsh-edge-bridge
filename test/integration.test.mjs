@@ -79,7 +79,8 @@ test('tabs list/activate/close work', { timeout: 60000 }, () => {
     const visibility = evalJs(env(), 'document.visibilityState', ['--tab', created.tab]).value;
     assert.equal(visibility, 'visible');
   }
-  runOk(['close', created.tab], env());
+  // The id printed by `tabs` is an 8-char prefix; every command must accept it.
+  runOk(['close', created.tab.slice(0, 8)], env());
   assert.ok(!runOk(['tabs'], env()).json.tabs.some((t) => t.id === created.tab));
 });
 
@@ -229,11 +230,12 @@ test('frames and frame-scoped eval/text/wait', { timeout: 90000 }, () => {
   const frames = runOk(['frames'], env()).json.frames;
   const inner = frames.find((f) => f.url.includes('srcdoc'));
   assert.ok(inner, 'srcdoc frame is listed');
-  const value = runOk(['eval', "document.querySelector('#inside').textContent", '--frame', inner.id], env()).json.value;
+  const shortFrame = inner.id.slice(0, 8);
+  const value = runOk(['eval', "document.querySelector('#inside').textContent", '--frame', shortFrame], env()).json.value;
   assert.equal(value, 'Frame Inside');
-  const frameText = runOk(['text', '#inside', '--frame', inner.id], env()).json.text;
+  const frameText = runOk(['text', '#inside', '--frame', shortFrame], env()).json.text;
   assert.equal(frameText, 'Frame Inside');
-  runOk(['wait', '#inside', '--frame', inner.id], env());
+  runOk(['wait', '#inside', '--frame', shortFrame], env());
 });
 
 test('window bounds and maximize/restore', { timeout: 60000 }, (t) => {

@@ -443,43 +443,61 @@ class Browser {
     return page;
   }
 
-  async resolve(ref) {
-    const targets = (await this.listTargets()).filter((t) => t.type === 'page');
-    if (this.activeId && !targets.some((t) => t.id === this.activeId)) this.activeId = null;
-    if (!targets.length) {
+  async resolve(ref, opts = {}) {
+    const target = await this.targetFor(ref, opts);
+    return this.attach(target.id);
+  }
+
+  // One resolver for every command that names a tab: close, activate, detach,
+  // navigation and the page routes all go through this. The rules are:
+  // exact id, then a 4+ char id prefix, then a numeric index, then a unique
+  // URL/title substring.
+  async targetFor(ref, { targets, create = true } = {}) {
+    const list = (targets || (await this.listTargets())).filter((t) => t.type === 'page');
+    if (this.activeId && !list.some((t) => t.id === this.activeId)) this.activeId = null;
+    if (!list.length) {
+      if (!create) throw new Error('no page targets are available');
       const id = await this.newTab('about:blank', { active: true });
-      return this.attach(id);
+      const fresh = (await this.listTargets()).filter((t) => t.type === 'page');
+      const created = fresh.find((t) => t.id === id);
+      if (!created) throw new Error('created a tab but it did not appear in the target list');
+      return created;
     }
-    let target;
+
     const isDefault = ref === undefined || ref === null || ref === '' || ref === 'active';
     if (isDefault) {
-      // Edge opens its own edge:// pages (first run, sync, restore) next to the
-      // page we asked for. A bare command should not land on those unless the
-      // caller explicitly selected one.
-      const active = targets.find((t) => t.id === this.activeId);
-      const navigable = targets.filter((t) => !isInternalTargetUrl(t.url));
-      target = active || navigable[0] || targets[0];
+      const active = list.find((t) => t.id === this.activeId);
+      const navigable = list.filter((t) => !isInternalTargetUrl(t.url));
+      const target = active || navigable[0] || list[0];
       if (!this.activeId) this.activeId = target.id;
-    } else if (typeof ref === 'number' || /^\d+$/.test(String(ref))) {
-      target = targets[Number(ref)];
-    } else if (/^[0-9a-f]{4,32}$/i.test(String(ref))) {
-      // Accept a full target id or the short prefix printed by `tabs`/`status`.
-      const lower = String(ref).toLowerCase();
-      const exact = targets.find((t) => t.id.toLowerCase() === lower);
-      if (exact) {
-        target = exact;
-      } else {
-        const hits = targets.filter((t) => t.id.toLowerCase().startsWith(lower));
-        target = hits.length === 1 ? hits[0] : undefined;
+      return target;
+    }
+
+    const raw = String(ref);
+    const lower = raw.toLowerCase();
+    const exact = list.find((t) => t.id.toLowerCase() === lower);
+    if (exact) return exact;
+
+    if (/^[0-9a-f]{4,32}$/i.test(raw)) {
+      const hits = list.filter((t) => t.id.toLowerCase().startsWith(lower));
+      if (hits.length === 1) return hits[0];
+      if (hits.length > 1) {
+        throw new Error(`ambiguous tab id prefix: ${ref} matches ${hits.length} tabs`);
       }
-    } else {
-      target = targets.find((t) => (t.url || '').includes(String(ref)) || (t.title || '').includes(String(ref)));
     }
-    if (!target) {
-      const available = targets.map((t, i) => `${i}:${t.title || t.url}`).join(' | ');
-      throw new Error(`tab not found: ${ref}. Available: ${available}`);
+
+    if (/^\d+$/.test(raw)) {
+      const index = Number(raw);
+      if (Number.isInteger(index) && index >= 0 && index < list.length) return list[index];
     }
-    return this.attach(target.id);
+
+    const hits = list.filter((t) => (t.url || '').includes(raw) || (t.title || '').includes(raw));
+    if (hits.length === 1) return hits[0];
+    if (hits.length > 1) {
+      throw new Error(`ambiguous tab match: ${ref} matches ${hits.length} tabs; use an id or index`);
+    }
+    const available = list.map((t, i) => `${i}:${t.title || t.url}`).join(' | ');
+    throw new Error(`tab not found: ${ref}. Available: ${available}`);
   }
 
   async newTab(url = 'about:blank', { active = true, wait = true } = {}) {
@@ -509,17 +527,11 @@ class Browser {
 
   async close(ref) {
     await this.ensure();
-    const targets = (await this.listTargets()).filter((t) => t.type === 'page');
-    let id;
-    if (ref === undefined || ref === null || ref === 'active') {
-      if (!this.activeId) {
-        throw new Error('no active tab is known; pass an explicit tab id, url substring or index');
-      }
-      id = this.activeId;
-    } else if (/^\d+$/.test(String(ref))) id = targets[Number(ref)]?.id;
-    else if (/^[0-9a-f]{32}$/i.test(String(ref))) id = targets.find((t) => t.id.toLowerCase() === String(ref).toLowerCase())?.id;
-    else id = targets.find((t) => (t.url || '').includes(String(ref)) || (t.title || '').includes(String(ref)))?.id;
-    if (!id) throw new Error(`tab not found: ${ref}`);
+    if ((ref === undefined || ref === null || ref === '' || ref === 'active') && !this.activeId) {
+      throw new Error('no active tab is known; pass an explicit tab id, url substring or index');
+    }
+    const target = await this.targetFor(ref, { create: false });
+    const id = target.id;
     const page = this.pages.get(id);
     if (page) page.dispose();
     this.pages.delete(id);

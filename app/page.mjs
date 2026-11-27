@@ -332,8 +332,15 @@ export class PageSession {
   async resolveFrame(ref) {
     const frames = await this.frames();
     if (!ref) return frames[0];
-    const exact = frames.find((f) => f.id === ref);
-    const hit = exact || frames.find((f) => (f.url || '').includes(String(ref)) || (f.name || '').includes(String(ref)));
+    const raw = String(ref);
+    const lower = raw.toLowerCase();
+    const exact = frames.find((f) => f.id === raw);
+    if (exact) return exact;
+    const idHits = frames.filter((f) => f.id.toLowerCase().startsWith(lower));
+    const byId = idHits.length === 1 ? idHits[0] : null;
+    if (byId) return byId;
+    const hits = frames.filter((f) => (f.url || '').includes(raw) || (f.name || '').includes(raw));
+    const hit = hits.length === 1 ? hits[0] : null;
     if (!hit) {
       const available = frames.map((f) => `${f.id.slice(0, 8)}:${f.name || f.url}`).join(' | ');
       throw new Error(`frame not found: ${ref}. Available: ${available}`);
